@@ -42,7 +42,8 @@ def texto_da_atualizacao(lanc, atual, pode_instalar, pasta_dados):
 class DialogoAtualizacao(wx.Dialog):
     """`escolha` fica "instalar", "pagina" ou "nao"."""
 
-    def __init__(self, pai, lanc, atual, pode_instalar, pasta_dados):
+    def __init__(self, pai, lanc, atual, pode_instalar, pasta_dados,
+                 fala=None):
         super().__init__(pai, title="Versão nova do %s" % NOME,
                          size=(640, 520),
                          style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)

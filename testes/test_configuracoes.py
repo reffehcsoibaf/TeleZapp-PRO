@@ -241,26 +241,45 @@ def test_atalhos_lista_filtra_pela_busca(mod):
     assert [a.chave for a, _ in mod.atalhos_lista("")] == ["a", "b"]
 
 
+def test_atalhos_categorias_sem_registro_e_na_ordem(mod):
+    assert mod.atalhos_categorias() == []
+    mod.registro = _registro()
+    mod.registro.registrar("g", "&Gama", "Geral")
+    assert mod.atalhos_categorias() == ["Mensagens", "Geral"]
+
+
 def test_interface_e_mensagens_reunem_as_categorias_antigas(mod):
     cats = categorias()
     assert "Avisos" not in cats and "Leitura" not in cats
     assert "Escrita" not in cats
     assert "Interface" in cats and "Mensagens" in cats
-    assert mod.grupos("Interface") == ["Conteúdo falado", "Confirmações"]
+    assert mod.grupos("Interface") == ["Conteúdo falado", "Confirmações",
+                                      "Navegador interno"]
     falado = {o.chave for o in mod.opcoes_do_grupo("Interface",
                                                    "Conteúdo falado")}
     assert falado == {"falar_novas", "falar_novas_outras_conversas",
-                      "falar_novas_fora_do_telezapp", "confirmar_envio",
+                      "falar_novas_fora_do_telezapp", "falar_voz_preparando",
+                      "falar_voz_enviada", "confirmar_envio",
                       "falar_reacoes", "falar_descricoes",
-                      "falar_quantas_no_filtro"}
+                      "falar_quantas_no_filtro",
+                      "falar_aviso_estado_celular",
+                      "falar_fim_da_busca_sozinha"}
     assert "avisar_chamadas_whatsapp" not in {   # sem conta, nao aparece
-        o.chave for o in mod.opcoes("Interface")}
+        o.chave for o in mod.opcoes("Mídias")}
     mod.cfg.salvar_conta({"id": "t1", "servico": "telegram"})
+    assert "avisar_chamadas_whatsapp" in {
+        o.chave for o in mod.opcoes_do_grupo("Mídias",
+                                             "Chamadas de voz e vídeo")}
     soltas = {o.chave for o in mod.opcoes("Interface")}
-    assert soltas == {"status_no_titulo", "avisar_chamadas_whatsapp",
+    assert soltas == {"status_no_titulo",
                       "ocultar_contatos_duplicados", "manter_posicao_fixadas",
-                      "trazer_contatos_ao_abrir",
-                      "como_me_chamar", "tamanho_letra", "modo_exibicao"}
+                      "trazer_contatos_ao_abrir", "tamanho_letra", "modo_exibicao",
+                      "abrir_links_navegador"}
+    assert {o.chave for o in mod.opcoes_do_grupo(
+        "Interface", "Navegador interno")} == {
+        "abrir_links_em", "navegador_lembrar_sites"}
+    assert "compartilhar_uso" in {o.chave for o in mod.opcoes("Avançado")}
+    assert "como_me_chamar" in {o.chave for o in mod.opcoes("Mensagens")}
     assert "prioridade_abertura" in {o.chave for o in mod.opcoes("Sistema")}
     assert "estilo" not in {o.chave for o in config.OPCOES}   # virou a lista
     assert {"ortografia_idioma", "enter_envia"} <= {
@@ -361,7 +380,7 @@ def test_redefinir_padroes_marca_tudo_como_pendente_e_poupa_a_privacidade(mod):
 
 def pacotes_padrao():
     from telezapp.nucleo import pacotes_de_som
-    return pacotes_de_som.PADRAO
+    return pacotes_de_som.DE_FABRICA
 
 
 def test_opcoes_de_um_servico_so_aparecem_com_conta_dele(mod):
@@ -391,6 +410,7 @@ def test_chamada_do_telegram_recebida_e_ignorada_com_o_aviso_desligado(
         chamadas={}, _video_pedido={},
         _nova=lambda *a, **k: nova.append(a),
         atualizar_dispositivos=lambda: None,
+        _descartar_toques_parados=lambda: asyncio.sleep(0),
         nome_de=lambda cid: asyncio.sleep(0, "Ana"))
     upd = types.SimpleNamespace(chat_id=7)
     asyncio.run(ct.ChamadasTelegram._ao_receber(fake, None, upd))

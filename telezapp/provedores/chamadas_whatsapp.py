@@ -34,6 +34,18 @@ from telezapp.nucleo import eventos as ev
 
 log = logging.getLogger("telezapp.chamadas")
 
+# O WhatsApp nao deixa ligar para grupos com mais gente que isso
+LIMITE_DO_GRUPO = 32
+# Quanto esperar o convite de um grupo (evento "offer") depois do "incoming"
+ESPERA_DA_OFERTA_S = 2.0
+# Quanto tempo um convite de chamada em grupo continua valendo para entrar
+VALIDADE_DA_OFERTA_S = 3600
+TEXTO_GRUPO_SEM_A_CAIXA = (
+    "Esta chamada é de um grupo. Com as chamadas em grupo desligadas, o "
+    "WhatsApp costuma recusar o atendimento. Para tentar entrar, marque "
+    "Chamadas em grupo do WhatsApp em Configurações, Recursos "
+    "experimentais.")
+
 BYTES_POR_QUADRO = 1920          # 960 amostras de 16 bits (60 ms a 16 kHz)
 TAXA = 16000
 AMOSTRAS = 960
@@ -45,6 +57,8 @@ PERIODO_DO_DIAGNOSTICO_S = 5     # janela do diagnostico do alto-falante
 MINIMO_DE_QUADROS_TOCADOS = 20   # em 5 s (o normal passa de 70)
 QUADROS_POR_REGISTRO = 83        # um registro do eco a cada 5 s (quadros de 60 ms)
 FASE_CONECTANDO = 3              # CallPhase do meowcaller: Connecting
+FASE_ATIVA = 4                   # CallPhase do meowcaller: Active
+PREFIXO_DE_LINK = "link:"        # id da "conversa" de uma chamada por link
 BYTES_DO_VIDEO = 512 * 1024      # uma unidade de acesso H.264 cabe com folga
 FIM_DO_VIDEO = -2                # retorno da DLL: a chamada acabou
 # CallVideo: o que fazer com o video da chamada
@@ -116,6 +130,7 @@ class Ponte:
         g.CallWriteAudio.argtypes = [c.c_char_p, c.c_char_p, c.c_char_p,
                                      c.c_int]
         g.CallWriteAudio.restype = c.c_int
+        self._preparar_grupo()
         self._buf_ev = ctypes.create_string_buffer(4096)
         self._buf_audio = ctypes.create_string_buffer(BYTES_POR_QUADRO)
         if self.suporta_video():
@@ -131,6 +146,169 @@ class Ponte:
                                         c.c_int, c.c_int]
             g.CallReadVideo.restype = c.c_int
             self._buf_video = ctypes.create_string_buffer(BYTES_DO_VIDEO)
+            if hasattr(g, "CallReadParticipantVideo"):
+                g.CallReadParticipantVideo.argtypes = [
+                    c.c_char_p, c.c_char_p, c.c_char_p, c.c_int,
+                    c.c_char_p, c.c_int, c.c_int]
+                g.CallReadParticipantVideo.restype = c.c_int
+                self._buf_quem = ctypes.create_string_buffer(256)
+
+    def _preparar_grupo(self):
+        """As funcoes de chamada em grupo, so se a DLL as tem."""
+        g, c = self.go, ctypes
+        if hasattr(g, "CallGroupDial"):
+            g.CallGroupDial.argtypes = [c.c_char_p, c.c_char_p, c.c_int,
+                                        c.c_char_p, c.c_int]
+            g.CallGroupDial.restype = c.c_int
+        if self.suporta_em_andamento():
+            g.CallLobby.argtypes = [c.c_char_p, c.c_char_p, c.c_char_p,
+                                    c.c_char_p, c.c_int]
+            g.CallLobby.restype = c.c_int
+            g.CallJoinOngoing.argtypes = [c.c_char_p, c.c_char_p, c.c_char_p,
+                                          c.c_int, c.c_char_p, c.c_int]
+            g.CallJoinOngoing.restype = c.c_int
+            g.CallRoster.argtypes = [c.c_char_p, c.c_char_p, c.c_char_p,
+                                     c.c_int]
+            g.CallRoster.restype = c.c_int
+        if hasattr(g, "CallAddParticipant"):
+            g.CallAddParticipant.argtypes = [c.c_char_p, c.c_char_p,
+                                             c.c_char_p, c.c_char_p, c.c_int]
+            g.CallAddParticipant.restype = c.c_int
+        if self.suporta_link():
+            for nome in ("CallLinkPreview", "CallLinkJoin"):
+                f = getattr(g, nome)
+                f.argtypes = [c.c_char_p, c.c_char_p, c.c_int,
+                              c.c_char_p, c.c_int]
+                f.restype = c.c_int
+            g.CallLinkCreate.argtypes = [c.c_char_p, c.c_int, c.c_char_p,
+                                         c.c_int]
+            g.CallLinkCreate.restype = c.c_int
+        if self.suporta_controles_de_grupo():
+            for nome in ("CallWaitingAdmit", "CallWaitingDeny"):
+                f = getattr(g, nome)
+                f.argtypes = [c.c_char_p, c.c_char_p, c.c_char_p,
+                              c.c_char_p, c.c_int]
+                f.restype = c.c_int
+            for nome in ("CallApprovalRequired", "CallHand"):
+                f = getattr(g, nome)
+                f.argtypes = [c.c_char_p, c.c_char_p, c.c_int,
+                              c.c_char_p, c.c_int]
+                f.restype = c.c_int
+            g.CallReact.argtypes = [c.c_char_p, c.c_char_p, c.c_char_p,
+                                    c.c_char_p, c.c_int]
+            g.CallReact.restype = c.c_int
+
+    def suporta_controles_de_grupo(self):
+        """Sala de espera, reacoes e mao levantada (chamada por link)."""
+        return all(hasattr(self.go, n) for n in (
+            "CallWaitingAdmit", "CallWaitingDeny", "CallApprovalRequired",
+            "CallReact", "CallHand"))
+
+    def admitir(self, chamada, quem, aceitar=True):
+        """True se o servidor aceitou deixar entrar (ou recusar) `quem`."""
+        f = self.go.CallWaitingAdmit if aceitar else self.go.CallWaitingDeny
+        return bool(self._json(f, chamada.encode(), quem.encode(),
+                               tamanho=512).get("ok"))
+
+    def exigir_aprovacao(self, chamada, ligado):
+        return bool(self._json(self.go.CallApprovalRequired,
+                               chamada.encode(), 1 if ligado else 0,
+                               tamanho=512).get("ok"))
+
+    def reagir(self, chamada, emoji):
+        return bool(self._json(self.go.CallReact, chamada.encode(),
+                               emoji.encode(), tamanho=512).get("ok"))
+
+    def levantar_mao(self, chamada, levantada):
+        return bool(self._json(self.go.CallHand, chamada.encode(),
+                               1 if levantada else 0, tamanho=512).get("ok"))
+
+    def suporta_link(self):
+        """A DLL sabe consultar, entrar e criar links de chamada?"""
+        return all(hasattr(self.go, n) for n in (
+            "CallLinkPreview", "CallLinkJoin", "CallLinkCreate"))
+
+    def previa_link(self, codigo, video):
+        """{"video", "approval", "admin", "creator"...} ou {"error"}."""
+        return self._json(self.go.CallLinkPreview, codigo.encode(),
+                          1 if video else 0, tamanho=2048)
+
+    def entrar_por_link(self, codigo, video):
+        """{"call", "waiting", "approval", "admin"} ou {"error"}."""
+        return self._json(self.go.CallLinkJoin, codigo.encode(),
+                          1 if video else 0, tamanho=1024)
+
+    def criar_link(self, video):
+        """{"url", "video"} ou {"error"}."""
+        buf = ctypes.create_string_buffer(1024)
+        n = self.go.CallLinkCreate(self.uuid, 1 if video else 0, buf, 1024)
+        if n <= 0:
+            return {"error": "A DLL não respondeu."}
+        try:
+            return json.loads(buf.value.decode("utf-8"))
+        except ValueError:
+            return {"error": "Resposta ilegível da DLL."}
+
+    def suporta_grupo(self):
+        return hasattr(self.go, "CallGroupDial")
+
+    def suporta_em_andamento(self):
+        return all(hasattr(self.go, n) for n in (
+            "CallLobby", "CallJoinOngoing", "CallRoster"))
+
+    def suporta_adicionar(self):
+        return hasattr(self.go, "CallAddParticipant")
+
+    def _json(self, funcao, *args, tamanho=16384):
+        """Chama uma funcao da DLL que escreve JSON e devolve o dict, ou
+        {"error": texto} se ela nao respondeu."""
+        buf = ctypes.create_string_buffer(tamanho)
+        n = funcao(self.uuid, *args, buf, tamanho)
+        if n <= 0:
+            return {"error": "A DLL não respondeu."}
+        try:
+            return json.loads(buf.value.decode("utf-8"))
+        except ValueError:
+            return {"error": "Resposta ilegível da DLL."}
+
+    def ligar_grupo(self, grupo, video=False):
+        """(id_da_chamada, erro): liga para todos os membros do grupo."""
+        r = self._json(self.go.CallGroupDial, grupo.encode(),
+                       1 if video else 0, tamanho=1024)
+        if "call" not in r:
+            return "", r.get("error", "erro desconhecido")
+        return r["call"], ""
+
+    def lobby(self, chamada, criador):
+        """Como esta uma chamada em grupo de que nao participamos:
+        {"call", "groupJid", "video", "participants"}, {"over": True} ou
+        {"error"}."""
+        return self._json(self.go.CallLobby, chamada.encode(),
+                          criador.encode())
+
+    def entrar(self, chamada, criador, video=False):
+        """(id_da_chamada, erro): entra numa chamada em grupo em andamento."""
+        r = self._json(self.go.CallJoinOngoing, chamada.encode(),
+                       criador.encode(), 1 if video else 0, tamanho=1024)
+        if "call" not in r:
+            return "", r.get("error", "erro desconhecido")
+        return r["call"], ""
+
+    def roster(self, chamada):
+        """Lista [{"jid", "pn", "state"}] de quem esta na chamada, ou None se
+        a DLL nao conhece a chamada."""
+        r = self._json(self.go.CallRoster, chamada.encode())
+        if "participants" not in r:
+            return None
+        return r["participants"]
+
+    def adicionar(self, chamada, alvo):
+        """Convida `alvo` (numero ou LID): "invited", "rang" ou "failed"."""
+        r = self._json(self.go.CallAddParticipant, chamada.encode(),
+                       alvo.encode(), tamanho=1024)
+        if r.get("rang"):
+            return "rang"
+        return "invited" if r.get("ok") else "failed"
 
     def ligada(self):
         return self.go.CallsEnabled(self.uuid) == 1
@@ -179,6 +357,21 @@ class Ponte:
                                   self._buf_video, BYTES_DO_VIDEO, espera_ms)
         if n > 0:
             return self._buf_video.raw[:n]
+        return False if n == FIM_DO_VIDEO else None
+
+    def suporta_video_de_participantes(self):
+        return hasattr(self.go, "CallReadParticipantVideo") and \
+            self.suporta_video()
+
+    def ler_video_de_participante(self, chamada, espera_ms=500):
+        """(quem, bytes) de uma unidade de acesso de um participante da
+        chamada em grupo, None (nada a tempo) ou False (a chamada acabou)."""
+        n = self.go.CallReadParticipantVideo(
+            self.uuid, chamada.encode(), self._buf_quem, 256,
+            self._buf_video, BYTES_DO_VIDEO, espera_ms)
+        if n > 0:
+            return (self._buf_quem.value.decode("utf-8", "replace"),
+                    self._buf_video.raw[:n])
         return False if n == FIM_DO_VIDEO else None
 
     def atender(self, chamada):
@@ -307,12 +500,17 @@ class Audio:
         return fluxo
 
 
+# quanto esperar a chamada atual acabar ao trocar para a segunda (segundos)
+ESPERA_PARA_TROCAR_S = 6.0
+
+
 class _Ligacao:
     """Uma chamada em andamento: ids, motivo desejado e as threads de audio."""
 
     def __init__(self, chamada, call_id=""):
         self.chamada = chamada          # ch.Chamada
         self.call_id = call_id
+        self.criada_em = time.monotonic()
         self.intencao = ""              # motivo se fomos nos a encerrar
         self.rejeitada = False          # a DLL disse "rejected"
         self.mic = self.saida = ""
@@ -323,6 +521,15 @@ class _Ligacao:
         self.quadros_retorno = 0
         self.quadros_mic = 0
         self.vigia_audio = False
+        self.era_grupo = False          # a oferta era de uma chamada em grupo
+        self.na_sala = False            # link: esperando o anfitriao aprovar
+        self.sala = {}                  # link: ultima sala de espera (evento)
+        self.sala_avisada = set()       # quem ja foi anunciado na sala
+        self.mao = False                # a nossa mao esta levantada
+        self.maos = {}                  # link: quem esta com a mao levantada
+        self.historico = []             # link: o que aconteceu (texto)
+        self.video_de = {}              # link: quem manda video -> numero
+        self.foco_video = None          # link: so o video desta pessoa
         self.parar = threading.Event()
         self.trocar_mic = threading.Event()
         self.trocar_saida = threading.Event()
@@ -357,6 +564,22 @@ class ChamadasWhatsApp:
         self.video = midia_video        # trocavel nos testes
         self.som_pc = midia_som_pc      # trocavel nos testes
         self.ligacoes = {}              # id da conversa -> _Ligacao
+        # chamadas em grupo (recurso experimental): o provedor liga e le
+        # as caixas de Configuracoes, Recursos experimentais
+        self.grupo_ligado = lambda: False
+        self.andamento_ligado = lambda: False
+        self.video_grupo_ligado = lambda: False   # video em grupo (experimental)
+        self.adicionar_ligado = lambda: False
+        self.link_ligado = lambda: False   # chamadas por link (experimental)
+        self.nome_de_jid = lambda jid, pn="": ""   # nome de um participante
+        self.membros_de = lambda cid: None         # [jid] do grupo, ou None
+        self._ofertas = {}              # call_id -> convite de chamada em grupo
+        self._vistos_de_grupo = {}      # call_id -> quando; mesmo sem a caixa
+        self._eventos_cedo = {}         # call_id -> eventos antes do id
+        # segunda chamada com outra em andamento (recurso experimental)
+        self.espera_ligada = lambda: False
+        self._espera = {}               # id da conversa -> _Ligacao tocando
+        self._trocando = False          # estamos trocando de chamada
         self._trava = threading.RLock()
         self._parar = threading.Event()
         self._thread = None
@@ -425,16 +648,49 @@ class ChamadasWhatsApp:
         mics, saidas = self._nomes
         return list(mics), list(saidas)
 
+    @property
+    def suporta_video_em_grupo(self):
+        """Video em chamadas em grupo comuns: caixa experimental marcada, a
+        conta sabe video e a DLL entrega o video de cada participante."""
+        try:
+            return bool(self.video_grupo_ligado() and self.suporta_video
+                        and self.suporta_video_de_link)
+        except Exception:
+            return False
+
+    def _grupo_com_video(self, c):
+        """Esta chamada em grupo leva video? Por link (experimental) ou, com
+        a caixa do video em grupo, nas chamadas em grupo comuns."""
+        if not c.grupo:
+            return False
+        if c.por_link:
+            return self.suporta_video_de_link
+        return self.suporta_video_em_grupo
+
     # --------------------------------------------------------- estados
     def _publicar(self, c):
-        c.suporta_video = self.suporta_video
-        c.suporta_tela = self.suporta_video
+        # em grupo so ha voz: video e tela ficam de fora, menos na chamada
+        # por link (experimental)
+        com_video = not c.grupo or self._grupo_com_video(c)
+        c.suporta_video = self.suporta_video and com_video
+        c.suporta_tela = self.suporta_video and com_video
         c.suporta_som_pc = self.suporta_som_pc
+        c.suporta_adicionar = self._pode_convidar(c)
         self.barramento.publicar(ev.EstadoChamada(
             self.conta_id, str(c.conversa_id), c.estado, c.nome, c.entrante,
             c.motivo, c.erro, c.video, c.camera, c.video_remoto,
             c.suporta_video, c.tela, c.som_pc, c.suporta_tela,
-            c.suporta_som_pc))
+            c.suporta_som_pc, c.grupo, tuple(c.participantes),
+            c.suporta_adicionar))
+
+    def _pode_convidar(self, c):
+        """Da para convidar mais gente? So em chamada em andamento e com a
+        caixa dos Recursos experimentais marcada."""
+        try:
+            return bool(c.estado == ch.EM_CHAMADA and self.adicionar_ligado()
+                        and self.ponte.suporta_adicionar())
+        except Exception:
+            return False
 
     def _mudar(self, cid, estado, motivo="", erro=""):
         with self._trava:
@@ -448,6 +704,23 @@ class ChamadasWhatsApp:
                 self._parar_som_pc(lig)
                 self.ligacoes.pop(cid, None)
         self._publicar(c)
+        if estado == ch.ENCERRADA:
+            self._registrar_para_uso(lig)
+            self._promover_espera()
+
+    def _registrar_para_uso(self, lig):
+        """Entrega ao resumo de uso (opcional) so categorias e numeros da
+        chamada que acabou; nunca atrapalha a chamada."""
+        try:
+            from telezapp.nucleo import uso_chamadas
+            c = lig.chamada
+            uso_chamadas.concluir(
+                lig.call_id, entrante=c.entrante, video=c.video,
+                grupo=c.grupo, por_link=c.por_link, motivo=c.motivo,
+                sem_som=lig.erro in (SEM_AUDIO, SEM_AUDIO_COM_RETORNO),
+                pessoas=len(c.participantes))
+        except Exception:
+            log.exception("registro da chamada para o resumo de uso")
 
     def _achar(self, call_id):
         with self._trava:
@@ -477,13 +750,21 @@ class ChamadasWhatsApp:
 
     def _tratar(self, e):
         tipo, call_id = e.get("ev"), e.get("call", "")
-        if tipo == "incoming":
+        if tipo == "offer":
+            self._ao_convite_de_grupo(e)
+        elif tipo == "group":
+            cid, lig = self._achar(call_id)
+            if lig is not None:
+                self._atualizar_participantes(cid, lig)
+        elif tipo == "incoming":
             self._ao_receber(call_id, e.get("peer", ""),
-                             bool(e.get("video")))
+                             bool(e.get("video")), bool(e.get("group")))
         elif tipo == "video":
             cid, lig = self._achar(call_id)
             if lig is not None:
                 self._ao_video_do_outro(cid, lig, e)
+        elif tipo in ("waiting", "reaction", "hand", "screen"):
+            self._ao_controle_de_grupo(tipo, call_id, e)
         elif tipo == "keyframe":
             cid, lig = self._achar(call_id)
             if lig is not None and lig.codificador is not None:
@@ -495,6 +776,13 @@ class ChamadasWhatsApp:
             # na chamada de saida a fase Connecting vem quando o relay e
             # alocado, ainda tocando: so a de entrada (que atendemos) conta
             if lig is not None and fase == FASE_CONECTANDO and                     lig.chamada.entrante:
+                self._ao_conectar(cid, lig)
+            elif lig is not None and lig.na_sala and \
+                    fase in (FASE_CONECTANDO, FASE_ATIVA):
+                # o anfitriao deixou entrar: agora abre o som
+                log.info("chamada por link: aprovado pelo anfitrião")
+                lig.na_sala = False
+                self._mudar(cid, ch.CONECTANDO)
                 self._ao_conectar(cid, lig)
         elif tipo == "accepted":
             cid, lig = self._achar(call_id)
@@ -509,6 +797,9 @@ class ChamadasWhatsApp:
                 self._iniciar_audio(cid, lig)
                 self._iniciar_video(cid, lig)
         elif tipo == "end":
+            self._esquecer_convite(call_id)
+            if self._acabou_a_espera(call_id):
+                return
             cid, lig = self._achar(call_id)
             if lig is not None:
                 self._ao_terminar(cid, lig, e.get("reason", ""))
@@ -573,13 +864,25 @@ class ChamadasWhatsApp:
         self.ligar(cid, lig.mic, lig.saida, video=lig.chamada.video,
                    camera=lig.camera_nome)
 
-    def _ao_receber(self, call_id, peer, video=False):
+    def _ao_receber(self, call_id, peer, video=False, grupo=False):
         # sem desligar: a chamada pode seguir em outro aparelho
         if self.oferta_velha is not None and self.oferta_velha(call_id):
             return
-        cid = self.conversa_do_peer(peer)
+        era_grupo = bool(grupo) or call_id in self._vistos_de_grupo
+        grupo = era_grupo and self.grupo_ligado()
+        cid = self._grupo_da_oferta(call_id) if grupo else ""
+        if not cid:
+            cid = self.conversa_do_peer(peer)
+            grupo = False          # sem saber o grupo, toca como antes
+        self._descartar_toques_parados()
         with self._trava:
             ocupado = bool(self.ligacoes)
+            pode_esperar = (ocupado and bool(cid) and not grupo
+                            and not self._espera and cid not in self.ligacoes
+                            and self._espera_ligada())
+        if pode_esperar:
+            self._receber_em_espera(cid, call_id, bool(video))
+            return
         if ocupado or not cid:
             log.info("chamada recebida com outra aberta: recusada")
             self.ponte.desligar(call_id)
@@ -590,20 +893,160 @@ class ChamadasWhatsApp:
             nome = ""
         self.atualizar_dispositivos()
         c = ch.Chamada(self.conta_id, cid, nome, True, ch.TOCANDO,
-                       video=bool(video))
+                       video=bool(video) and (
+                           not grupo or self.suporta_video_em_grupo),
+                       grupo=grupo)
+        lig = _Ligacao(c, call_id)
+        lig.era_grupo = era_grupo
         with self._trava:
-            self.ligacoes[cid] = _Ligacao(c, call_id)
+            self.ligacoes[cid] = lig
         self._publicar(c)
+        if era_grupo and not self.grupo_ligado():
+            self._avisar(TEXTO_GRUPO_SEM_A_CAIXA)
+
+    def _descartar_toques_parados(self):
+        """Chamada recebida que toca ha mais que o limite sem ninguem atender
+        e sem aviso de fim (o terminate se perdeu) nao pode prender a linha:
+        sem isto, toda chamada nova era recusada como "outra aberta" (log do
+        Igor, 23/11: uma oferta ficou 1h54 e 10 chamadas foram recusadas).
+        Recusa a velha no servidor, se der, e a tira da lista."""
+        agora = time.monotonic()
+        with self._trava:
+            velhas = [(cid, lig.call_id) for cid, lig in self.ligacoes.items()
+                      if lig.chamada.entrante
+                      and lig.chamada.estado == ch.TOCANDO
+                      and agora - lig.criada_em
+                      >= ch.SEGUNDOS_TOCANDO_SEM_INTERACAO]
+        for cid, call_id in velhas:
+            log.warning("chamada %s tocava ha mais de %d s sem aviso de fim: "
+                        "descartada para liberar a linha", call_id,
+                        ch.SEGUNDOS_TOCANDO_SEM_INTERACAO)
+            try:
+                if call_id:
+                    self.ponte.desligar(call_id)
+            except Exception:
+                log.exception("recusa da chamada parada")
+            self._mudar(cid, ch.ENCERRADA, ch.PERDIDA)
+
+    # ------------------------------------------ segunda chamada (experimental)
+    def _espera_ligada(self):
+        try:
+            return bool(self.espera_ligada())
+        except Exception:
+            return False
+
+    def _receber_em_espera(self, cid, call_id, video):
+        """Chegou uma chamada com outra em andamento: guarda e avisa, sem
+        atender nem recusar. A pessoa escolhe (recusar_espera ou
+        aceitar_espera)."""
+        try:
+            nome = self.nome_de(cid)
+        except Exception:
+            nome = ""
+        c = ch.Chamada(self.conta_id, cid, nome, True, ch.TOCANDO,
+                       video=video)
+        with self._trava:
+            self._espera[cid] = _Ligacao(c, call_id)
+        log.info("segunda chamada em espera: %s", call_id)
+        self.barramento.publicar(ev.ChamadaEmEspera(
+            self.conta_id, str(cid), nome, video, "tocando"))
+
+    def _acabou_a_espera(self, call_id):
+        """A chamada em espera terminou (quem ligou desistiu)? Avisa e
+        esquece; True se era ela."""
+        with self._trava:
+            achou = next((cid for cid, lig in self._espera.items()
+                          if lig.call_id == call_id), None)
+            lig = self._espera.pop(achou, None) if achou else None
+        if lig is None:
+            return False
+        c = lig.chamada
+        self.barramento.publicar(ev.ChamadaEmEspera(
+            self.conta_id, str(achou), c.nome, c.video, "perdida"))
+        return True
+
+    def _promover_espera(self):
+        """A chamada atual acabou e a outra ainda toca: passa a tocar como
+        uma chamada comum (a menos que estejamos trocando de chamada)."""
+        with self._trava:
+            if self._trocando or self.ligacoes or not self._espera:
+                return
+            cid, lig = next(iter(self._espera.items()))
+            self._espera.pop(cid)
+            self.ligacoes[cid] = lig
+        self._publicar(lig.chamada)
+
+    def recusar_espera(self, cid):
+        """Recusa a segunda chamada; a atual segue."""
+        with self._trava:
+            lig = self._espera.pop(cid, None)
+        if lig is None:
+            return
+        c = lig.chamada
+        self.ponte.desligar(lig.call_id)
+        self.barramento.publicar(ev.ChamadaEmEspera(
+            self.conta_id, str(cid), c.nome, c.video, "recusada"))
+
+    def aceitar_espera(self, cid, microfone="", saida="", camera=None):
+        """Encerra a chamada atual e atende a segunda. Se a atual nao acabar
+        a tempo, a segunda continua em espera."""
+        with self._trava:
+            lig = self._espera.get(cid)
+            if lig is None:
+                return
+            atuais = list(self.ligacoes)
+            self._trocando = True
+        try:
+            for outra in atuais:
+                self.encerrar(outra)
+            fim = time.monotonic() + ESPERA_PARA_TROCAR_S
+            while time.monotonic() < fim:
+                with self._trava:
+                    if not self.ligacoes:
+                        break
+                time.sleep(0.05)
+            with self._trava:
+                if self.ligacoes or self._espera.get(cid) is not lig:
+                    livre = False
+                else:
+                    self._espera.pop(cid)
+                    self.ligacoes[cid] = lig
+                    livre = True
+        finally:
+            self._trocando = False
+        if not livre:
+            self._avisar("Não consegui encerrar a chamada atual a tempo. A "
+                         "chamada em espera continua tocando.")
+            return
+        log.info("troca de chamada: atendendo a segunda (%s)", lig.call_id)
+        self.atender(cid, microfone, saida, camera)
 
     def _ao_terminar(self, cid, lig, razao):
         c = lig.chamada
         if lig.intencao:
             motivo, erro = lig.intencao, lig.erro
+        elif razao.startswith("server") and (
+                lig.era_grupo or lig.call_id in self._vistos_de_grupo):
+            motivo = ch.FALHA
+            erro = ("O WhatsApp recusou a entrada nesta chamada em grupo "
+                    "(%s). O TeleZapp PRO só entra em chamadas em grupo "
+                    "comuns por voz, sem vídeo." % razao
+                    if self.grupo_ligado() else
+                    "Esta era uma chamada em grupo, e o WhatsApp recusa o "
+                    "atendimento como chamada comum (%s). Para tentar "
+                    "entrar, marque Chamadas em grupo do WhatsApp e Entrar "
+                    "em chamadas em grupo que já começaram, em "
+                    "Configurações, Recursos experimentais. O vídeo só existe "
+                    "nas chamadas por link; nas chamadas em grupo comuns "
+                    "o TeleZapp PRO só usa voz." % razao)
         elif razao.startswith("server"):
             motivo, erro = ch.FALHA, ("O WhatsApp recusou a chamada (%s)."
                                       % razao)
         elif c.estado == ch.TOCANDO:
             motivo, erro = ch.PERDIDA, ""
+        elif c.estado == ch.ESPERANDO:
+            motivo, erro = ch.FALHA, ("O anfitrião não deixou você entrar "
+                                      "na chamada.")
         elif c.estado == ch.CHAMANDO:
             motivo = ch.RECUSADA if razao == "rejected" else ch.SEM_RESPOSTA
             erro = ""
@@ -617,6 +1060,9 @@ class ChamadasWhatsApp:
     def ligar(self, cid, microfone="", saida="", video=False, camera=None):
         """`video`: chamada de video; `camera`: o nome da camera (vazio = a
         primeira) ou None para comecar com ela desligada."""
+        grupo = cid.endswith("@g.us")
+        if grupo and not self._pode_ligar_para_grupo(cid):
+            return
         with self._trava:
             if self.ligacoes:
                 log.info("já existe uma chamada; ligar ignorado")
@@ -625,9 +1071,10 @@ class ChamadasWhatsApp:
                 nome = self.nome_de(cid)
             except Exception:
                 nome = ""
-            video = bool(video) and self.suporta_video
+            video = bool(video) and self.suporta_video and (
+                not grupo or self.suporta_video_em_grupo)
             c = ch.Chamada(self.conta_id, cid, nome, False, ch.CHAMANDO,
-                           video=video)
+                           video=video, grupo=grupo)
             lig = _Ligacao(c)
             lig.mic, lig.saida = microfone, saida
             lig.camera_nome = camera if video else None
@@ -637,9 +1084,33 @@ class ChamadasWhatsApp:
         threading.Thread(target=self._discar, args=(cid, lig),
                          name="chamada-discar", daemon=True).start()
 
+    def _avisar(self, texto):
+        self.barramento.publicar(ev.Aviso(self.conta_id, texto, False))
+
+    def _pode_ligar_para_grupo(self, cid):
+        """Confere o que a chamada em grupo exige; avisa e devolve False se
+        nao da."""
+        if not (self.grupo_ligado() and self.ponte.suporta_grupo()):
+            self._avisar("Chamadas em grupo não estão disponíveis. Marque a "
+                         "caixa em Configurações, Recursos experimentais.")
+            return False
+        try:
+            membros = self.membros_de(cid)
+        except Exception:
+            membros = None
+        if membros is not None and len(membros) > LIMITE_DO_GRUPO:
+            self._avisar("O WhatsApp não deixa ligar para grupos com mais "
+                         "de %d participantes." % LIMITE_DO_GRUPO)
+            return False
+        return True
+
     def _discar(self, cid, lig):
-        call_id, _peer, erro = self.ponte.ligar(self.destino_de(cid),
-                                                lig.chamada.video)
+        if lig.chamada.grupo:
+            call_id, erro = self.ponte.ligar_grupo(cid, lig.chamada.video)
+            _peer = ""
+        else:
+            call_id, _peer, erro = self.ponte.ligar(self.destino_de(cid),
+                                                    lig.chamada.video)
         if erro:
             log.warning("não foi possível ligar: %s", erro)
             self._mudar(cid, ch.ENCERRADA, ch.FALHA,
@@ -666,6 +1137,475 @@ class ChamadasWhatsApp:
         threading.Thread(target=vigia, name="chamada-vigia",
                          daemon=True).start()
 
+    # ------------------------------------------- chamada em grupo
+    def _ao_convite_de_grupo(self, e):
+        """Chegou o convite de uma chamada em grupo (tocando ou nao): guarda
+        para poder entrar nela enquanto durar."""
+        call_id, grupo = e.get("call", ""), e.get("group", "")
+        agora = time.monotonic()
+        if call_id and grupo:
+            # mesmo com as chamadas em grupo desligadas: se o WhatsApp
+            # recusar o atendimento, a explicacao diz que era de um grupo
+            with self._trava:
+                self._vistos_de_grupo = {
+                    k: v for k, v in self._vistos_de_grupo.items()
+                    if agora - v < VALIDADE_DA_OFERTA_S}
+                self._vistos_de_grupo[call_id] = agora
+        if not self.grupo_ligado():
+            return
+        if not call_id or not grupo:
+            return
+        with self._trava:
+            self._ofertas = {k: v for k, v in self._ofertas.items()
+                             if agora - v["quando"] < VALIDADE_DA_OFERTA_S}
+            self._ofertas[call_id] = {
+                "grupo": grupo, "criador": e.get("creator", ""),
+                "video": bool(e.get("video")), "quando": agora}
+        try:
+            cid = self.conversa_do_peer(grupo)
+        except Exception:
+            cid = ""
+        if cid and self.andamento_ligado():
+            self.barramento.publicar(ev.ChamadaEmAndamento(
+                self.conta_id, cid, call_id, e.get("creator", ""),
+                bool(e.get("video")), True))
+
+    def _esquecer_convite(self, call_id):
+        with self._trava:
+            oferta = self._ofertas.pop(call_id, None)
+        if oferta is None or not self.andamento_ligado():
+            return
+        try:
+            cid = self.conversa_do_peer(oferta["grupo"])
+        except Exception:
+            return
+        self.barramento.publicar(ev.ChamadaEmAndamento(
+            self.conta_id, cid, call_id, oferta["criador"], oferta["video"],
+            False))
+
+    def _grupo_da_oferta(self, call_id):
+        """O id da conversa do grupo de uma chamada que esta tocando. O
+        convite pode chegar um instante depois do aviso de chamada."""
+        fim = time.monotonic() + ESPERA_DA_OFERTA_S
+        while True:
+            with self._trava:
+                oferta = self._ofertas.get(call_id)
+            if oferta is not None:
+                try:
+                    return self.conversa_do_peer(oferta["grupo"])
+                except Exception:
+                    return ""
+            if time.monotonic() >= fim:
+                return ""
+            time.sleep(0.05)
+
+    def _atualizar_participantes(self, cid, lig):
+        """Le a lista de quem esta na chamada em grupo e avisa a janela."""
+        if not lig.call_id:
+            return
+        try:
+            lista = self.ponte.roster(lig.call_id)
+        except Exception:
+            log.exception("erro ao ler os participantes da chamada")
+            return
+        if lista is None:
+            return
+        novos = []
+        for p in lista:
+            jid = p.get("pn") or p.get("jid", "")
+            try:
+                nome = self.nome_de_jid(p.get("jid", ""), p.get("pn", ""))
+            except Exception:
+                nome = ""
+            novos.append((jid, nome, p.get("state", "")))
+        novos.sort(key=lambda x: (x[2] != ch.CONECTADO,
+                                  (x[1] or "").casefold()))
+        with self._trava:
+            c = lig.chamada
+            mudou = not c.grupo or c.participantes != novos
+            c.grupo = True
+            c.participantes = novos
+        if mudou:
+            self._publicar(c)
+
+    def adicionar(self, cid, alvos):
+        """Convida gente para a chamada em andamento. `alvos`: [(jid, nome)].
+        Avisa o resultado de cada um."""
+        with self._trava:
+            lig = self.ligacoes.get(cid)
+        if lig is None or lig.chamada.estado != ch.EM_CHAMADA or \
+                not lig.call_id:
+            self._avisar("Só dá para convidar com a chamada em andamento.")
+            return
+        if not (self.adicionar_ligado() and self.ponte.suporta_adicionar()):
+            self._avisar("Convidar para a chamada não está disponível.")
+            return
+
+        def trabalho():
+            resultados = []
+            for jid, nome in list(alvos)[:LIMITE_DO_GRUPO - 1]:
+                try:
+                    estado = self.ponte.adicionar(lig.call_id, jid)
+                except Exception:
+                    log.exception("erro ao convidar para a chamada")
+                    estado = "failed"
+                resultados.append((nome, estado))
+            self.barramento.publicar(ev.ResultadoDeConvites(
+                self.conta_id, cid, tuple(resultados)))
+            self._atualizar_participantes(cid, lig)
+        threading.Thread(target=trabalho, name="chamada-convidar",
+                         daemon=True).start()
+
+    def entrar_em_andamento(self, cid, call_id, microfone="", saida="",
+                            camera=None):
+        """Entra na chamada em grupo `call_id` que ja esta acontecendo no
+        grupo `cid` (o convite chegou antes e continua valendo)."""
+        with self._trava:
+            oferta = self._ofertas.get(call_id)
+            ocupado = bool(self.ligacoes)
+        if ocupado:
+            self._avisar("Já há uma chamada em andamento.")
+            return
+        if oferta is None or not (self.andamento_ligado()
+                                  and self.ponte.suporta_em_andamento()):
+            self._avisar("Não achei essa chamada em andamento.")
+            return
+        threading.Thread(target=self._entrar,
+                         args=(cid, call_id, oferta, microfone, saida, camera),
+                         name="chamada-entrar", daemon=True).start()
+
+    def _entrar(self, cid, call_id, oferta, microfone="", saida="",
+                camera=None):
+        r = self.ponte.lobby(call_id, oferta["criador"])
+        if r.get("over"):
+            self._avisar("Essa chamada em grupo já terminou.")
+            self._esquecer_convite(call_id)
+            return
+        if "error" in r:
+            self._avisar("Não consegui saber como está a chamada em grupo.")
+            return
+        with self._trava:
+            if self.ligacoes:
+                return
+            try:
+                nome = self.nome_de(cid)
+            except Exception:
+                nome = ""
+            com_video = bool(r.get("video")) and self.suporta_video_em_grupo
+            c = ch.Chamada(self.conta_id, cid, nome, False, ch.CONECTANDO,
+                           grupo=True, video=com_video)
+            lig = _Ligacao(c)
+            lig.mic, lig.saida = microfone, saida
+            lig.camera_nome = camera if com_video else None
+            self.ligacoes[cid] = lig
+        self.atualizar_dispositivos()
+        self._publicar(c)
+        nova, erro = self.ponte.entrar(call_id, oferta["criador"],
+                                       bool(r.get("video")))
+        if erro:
+            log.warning("não consegui entrar na chamada em grupo: %s", erro)
+            self._mudar(cid, ch.ENCERRADA, ch.FALHA,
+                        "Não consegui entrar na chamada em grupo.")
+            return
+        with self._trava:
+            lig.call_id = nova
+        self._ao_conectar(cid, lig)
+
+    # ------------------------------------------- chamadas por link
+    def suporta_link(self):
+        try:
+            return bool(self.link_ligado() and self.ponte.suporta_link())
+        except Exception:
+            return False
+
+    @property
+    def suporta_video_de_link(self):
+        """A DLL entrega o video de cada participante (chamada por link)?"""
+        try:
+            return bool(self.ponte.suporta_video_de_participantes())
+        except Exception:
+            return False
+
+    def entrar_por_link(self, codigo, video=False, microfone="", saida=""):
+        """Entra na chamada de um link call.whatsapp.com. Nunca grava o
+        codigo no log: quem o tem entra na chamada."""
+        if not self.suporta_link():
+            self._avisar("As chamadas por link não estão disponíveis. Marque "
+                         "a caixa em Configurações, Recursos experimentais.")
+            return
+        with self._trava:
+            ocupado = bool(self.ligacoes)
+        if ocupado:
+            self._avisar("Já há uma chamada em andamento.")
+            return
+        threading.Thread(target=self._entrar_por_link,
+                         args=(codigo, bool(video), microfone, saida),
+                         name="chamada-link", daemon=True).start()
+
+    def _entrar_por_link(self, codigo, video, microfone, saida):
+        cid = PREFIXO_DE_LINK + "chamada"
+        with self._trava:
+            if self.ligacoes:
+                return
+            c = ch.Chamada(self.conta_id, cid, "chamada por link", False,
+                           ch.CONECTANDO, grupo=True, por_link=True,
+                           video=bool(video) and self.suporta_video
+                           and self.suporta_video_de_link)
+            lig = _Ligacao(c)
+            lig.mic, lig.saida = microfone, saida
+            self.ligacoes[cid] = lig
+        self.atualizar_dispositivos()
+        self._publicar(c)
+        r = self.ponte.entrar_por_link(codigo, video)
+        if "call" not in r:
+            erro = r.get("error", "erro desconhecido")
+            log.warning("não consegui entrar na chamada por link: %s",
+                        erro.replace(codigo, "***"))
+            self._mudar(cid, ch.ENCERRADA, ch.FALHA, self._erro_do_link(erro))
+            return
+        with self._trava:
+            lig.call_id = r["call"]
+            lig.na_sala = bool(r.get("waiting"))
+            cedo = self._eventos_cedo.pop(r["call"], [])
+        for tipo, e in cedo:     # chegaram antes de sabermos o id da chamada
+            self._ao_controle_de_grupo(tipo, r["call"], e)
+        if lig.na_sala:
+            log.info("chamada por link: na sala de espera")
+            self._mudar(cid, ch.ESPERANDO)
+            return
+        self._ao_conectar(cid, lig)
+
+    @staticmethod
+    def _erro_do_link(texto):
+        """O erro da DLL em portugues para quem ouve."""
+        t = (texto or "").lower()
+        if "expired" in t or "not found" in t or "invalid" in t or \
+                "revoked" in t or "404" in t or "item-not-found" in t:
+            return ("Esse link de chamada não vale mais ou está "
+                    "incorreto.")
+        return "Não consegui entrar na chamada por link."
+
+    # ---- sala de espera, reações e mão levantada (chamada por link)
+    def _ao_controle_de_grupo(self, tipo, call_id, e):
+        cid, lig = self._achar(call_id)
+        if lig is None:
+            # o evento da sala vem durante a entrada, antes de a chamada ter
+            # id aqui: guarda e repete depois
+            with self._trava:
+                fila = self._eventos_cedo.setdefault(call_id, [])
+                if len(fila) < 20:
+                    fila.append((tipo, e))
+            return
+        if not lig.chamada.por_link:
+            return
+        quem = self._quem_e(e.get("who", ""))
+        if tipo == "waiting":
+            self._ao_mudar_a_sala(cid, lig, e)
+        elif tipo == "reaction":
+            if e.get("emoji") and not e.get("removed"):
+                self._avisar_e_guardar(
+                    lig, "%s reagiu com %s." % (quem, e["emoji"]))
+        elif tipo == "hand":
+            with self._trava:
+                if e.get("raised"):
+                    lig.maos[e.get("who", "")] = quem
+                else:
+                    lig.maos.pop(e.get("who", ""), None)
+            self._avisar_e_guardar(lig, "%s %s a mão." % (
+                quem, "levantou" if e.get("raised") else "baixou"))
+        elif tipo == "screen":
+            self._avisar_e_guardar(lig, "%s %s a tela." % (
+                quem, "começou a compartilhar" if e.get("active")
+                else "parou de compartilhar"))
+
+    def _avisar_e_guardar(self, lig, texto):
+        """Fala o aviso e o guarda no histórico da chamada (com a hora)."""
+        with self._trava:
+            lig.historico.append("%s %s" % (time.strftime("%H:%M"), texto))
+            del lig.historico[:-200]
+        self._avisar(texto)
+
+    def historico_da_chamada(self, cid):
+        with self._trava:
+            lig = self.ligacoes.get(cid)
+            return list(lig.historico) if lig is not None else []
+
+    def maos_levantadas(self, cid):
+        """Os nomes de quem está com a mão levantada."""
+        with self._trava:
+            lig = self.ligacoes.get(cid)
+            return sorted(lig.maos.values()) if lig is not None else []
+
+    def participantes_com_video(self, cid):
+        """[(quem, rótulo)] de quem mandou vídeo nesta chamada."""
+        with self._trava:
+            lig = self.ligacoes.get(cid)
+            if lig is None:
+                return []
+            itens = sorted(lig.video_de.items(), key=lambda x: x[1])
+        saida = []
+        for quem, n in itens:
+            try:
+                nome = self.nome_de_jid(quem, "")
+            except Exception:
+                nome = ""
+            saida.append((quem, nome or "Participante %d" % n))
+        return saida
+
+    def escolher_video(self, cid, quem=None):
+        """Mostra só o vídeo de `quem`; None volta para a grade."""
+        with self._trava:
+            lig = self.ligacoes.get(cid)
+            if lig is not None:
+                lig.foco_video = quem
+
+    def _quem_e(self, jid, pn=""):
+        try:
+            nome = self.nome_de_jid(jid, pn)
+        except Exception:
+            nome = ""
+        return nome or "Alguém"
+
+    def _ao_mudar_a_sala(self, cid, lig, e):
+        with self._trava:
+            lig.sala = e
+            novos = [u for u in e.get("users", [])
+                     if u.get("jid") not in lig.sala_avisada]
+            # quem sai da sala e volta é anunciado de novo
+            lig.sala_avisada = {u.get("jid") for u in e.get("users", [])}
+        if not e.get("admin") or not novos:
+            return
+        nomes = [self._quem_e(u.get("jid", ""), u.get("pn", ""))
+                 for u in novos]
+        self._avisar("%s quer entrar na chamada. Abra o menu Chamadas, Sala "
+                     "de espera." % ", ".join(nomes))
+
+    def sala_de_espera(self, cid):
+        """[(jid, nome)] de quem espera para entrar na chamada por link que
+        esta conta administra."""
+        with self._trava:
+            lig = self.ligacoes.get(cid)
+            sala = dict(lig.sala) if lig is not None else {}
+        return [(u.get("jid", ""), self._quem_e(u.get("jid", ""),
+                                                u.get("pn", "")))
+                for u in sala.get("users", [])]
+
+    def sou_anfitriao(self, cid):
+        with self._trava:
+            lig = self.ligacoes.get(cid)
+            return bool(lig is not None and lig.sala.get("admin"))
+
+    def aprovacao_exigida(self, cid):
+        with self._trava:
+            lig = self.ligacoes.get(cid)
+            return bool(lig is not None and lig.sala.get("enabled"))
+
+    def tratar_sala_de_espera(self, cid, jids, admitir):
+        """Deixa entrar (ou recusa) as pessoas escolhidas; avisa o resultado."""
+        with self._trava:
+            lig = self.ligacoes.get(cid)
+        if lig is None or not lig.call_id:
+            return
+
+        def trabalho():
+            ok = 0
+            for jid in jids:
+                try:
+                    if self.ponte.admitir(lig.call_id, jid, admitir):
+                        ok += 1
+                except Exception:
+                    log.exception("erro ao tratar a sala de espera")
+            acao = "deixei entrar" if admitir else "recusei"
+            if ok == len(jids):
+                self._avisar("Pronto, %s %d %s." % (
+                    acao, ok, "pessoa" if ok == 1 else "pessoas"))
+            else:
+                self._avisar("Não consegui tratar todas as pessoas (%d de "
+                             "%d)." % (ok, len(jids)))
+        threading.Thread(target=trabalho, name="chamada-sala",
+                         daemon=True).start()
+
+    def exigir_aprovacao(self, cid, ligado):
+        with self._trava:
+            lig = self.ligacoes.get(cid)
+        if lig is None or not lig.call_id:
+            return
+
+        def trabalho():
+            try:
+                ok = self.ponte.exigir_aprovacao(lig.call_id, ligado)
+            except Exception:
+                log.exception("erro ao mudar a aprovação para entrar")
+                ok = False
+            if ok:
+                self._avisar("Agora %s." % (
+                    "quem entrar pelo link espera a sua aprovação"
+                    if ligado else "todos entram pelo link sem aprovação"))
+            else:
+                self._avisar("Não consegui mudar a aprovação para entrar. "
+                             "Só o anfitrião pode.")
+        threading.Thread(target=trabalho, name="chamada-aprovacao",
+                         daemon=True).start()
+
+    def reagir(self, cid, emoji):
+        with self._trava:
+            lig = self.ligacoes.get(cid)
+        if lig is None or not lig.call_id:
+            return
+
+        def trabalho():
+            try:
+                ok = self.ponte.reagir(lig.call_id, emoji)
+            except Exception:
+                log.exception("erro ao reagir")
+                ok = False
+            self._avisar("Reagi com %s." % emoji if ok
+                         else "Não consegui reagir.")
+        threading.Thread(target=trabalho, name="chamada-reagir",
+                         daemon=True).start()
+
+    def alternar_mao(self, cid):
+        with self._trava:
+            lig = self.ligacoes.get(cid)
+        if lig is None or not lig.call_id:
+            return
+
+        def trabalho():
+            levantar = not lig.mao
+            try:
+                ok = self.ponte.levantar_mao(lig.call_id, levantar)
+            except Exception:
+                log.exception("erro ao levantar a mão")
+                ok = False
+            if ok:
+                lig.mao = levantar
+                self._avisar("Mão levantada." if levantar
+                             else "Mão baixada.")
+            else:
+                self._avisar("Não consegui mudar a mão levantada.")
+        threading.Thread(target=trabalho, name="chamada-mao",
+                         daemon=True).start()
+
+    def previa_do_link(self, codigo, video=False):
+        """(texto, erro): o que o servidor diz do link antes de entrar."""
+        if not self.suporta_link():
+            return {}, "As chamadas por link não estão disponíveis."
+        r = self.ponte.previa_link(codigo, video)
+        if "error" in r:
+            return {}, self._erro_do_link(r["error"])
+        return r, ""
+
+    def criar_link(self, video=False):
+        """(endereco, erro): cria um link de chamada que pode ser reusado."""
+        if not self.suporta_link():
+            return "", "As chamadas por link não estão disponíveis."
+        r = self.ponte.criar_link(video)
+        if not r.get("url"):
+            log.warning("não consegui criar o link de chamada: %s",
+                        r.get("error", "erro desconhecido"))
+            return "", "Não consegui criar o link de chamada."
+        return r["url"], ""
+
     # ----------------------------------------------------- controles
     def atender(self, cid, microfone="", saida="", camera=None):
         with self._trava:
@@ -676,9 +1616,61 @@ class ChamadasWhatsApp:
             lig.camera_nome = camera if lig.chamada.video else None
         self._mudar(cid, ch.CONECTANDO)
         self._vigiar_audio(cid, lig)
+        if lig.chamada.grupo and self._oferta_para_entrar(lig) is not None:
+            # convite de chamada em grupo ja em andamento: o WhatsApp recusa
+            # (431) o atendimento como chamada comum; entra como quem chega
+            # a uma chamada que ja comecou
+            threading.Thread(target=self._atender_entrando, args=(cid, lig),
+                             name="chamada-atender-grupo",
+                             daemon=True).start()
+            return
         if not self.ponte.atender(lig.call_id):
             self._mudar(cid, ch.ENCERRADA, ch.FALHA,
                         "Não foi possível atender a chamada.")
+
+    def _oferta_para_entrar(self, lig):
+        """O convite guardado desta chamada em grupo, se da para entrar nela
+        (caixa de entrar em andamento marcada e a DLL sabendo)."""
+        try:
+            if not (self.andamento_ligado()
+                    and self.ponte.suporta_em_andamento()):
+                return None
+        except Exception:
+            return None
+        with self._trava:
+            return self._ofertas.get(lig.call_id)
+
+    def _atender_entrando(self, cid, lig):
+        """Atende o convite de grupo entrando na chamada (lobby + entrar). Se
+        isso falhar, tenta o atendimento comum antes de desistir."""
+        oferta = self._oferta_para_entrar(lig)
+        call_id = lig.call_id
+        try:
+            r = self.ponte.lobby(call_id, oferta["criador"]) if oferta                 else {"error": "sem convite"}
+        except Exception:
+            log.exception("lobby da chamada em grupo")
+            r = {"error": "excecao"}
+        if r.get("over"):
+            self._esquecer_convite(call_id)
+            self._mudar(cid, ch.ENCERRADA, ch.FALHA,
+                        "Essa chamada em grupo já terminou.")
+            return
+        nova, erro = ("", "lobby: %s" % r["error"]) if "error" in r else             self.ponte.entrar(call_id, oferta["criador"],
+                              bool(r.get("video")))
+        if erro:
+            log.warning("não consegui entrar na chamada em grupo ao atender "
+                        "(%s); tentando o atendimento comum", erro)
+            if not self.ponte.atender(call_id):
+                self._mudar(cid, ch.ENCERRADA, ch.FALHA,
+                            "Não foi possível atender a chamada.")
+            return
+        log.info("chamada em grupo atendida entrando nela (%s)", call_id)
+        with self._trava:
+            lig.call_id = nova or call_id
+            if r.get("video") and self.suporta_video_em_grupo:
+                lig.chamada.video = True
+        self._publicar(lig.chamada)
+        self._ao_conectar(cid, lig)
 
     def encerrar(self, cid):
         with self._trava:
@@ -723,7 +1715,9 @@ class ChamadasWhatsApp:
     def _iniciar_video(self, cid, lig):
         """Chamada de video que conectou: comeca a ler o video do outro lado
         e, se a camera foi pedida, a ligar."""
-        if not lig.chamada.video or not self.suporta_video:
+        if not lig.chamada.video or not self.suporta_video or (
+                lig.chamada.grupo and not self._grupo_com_video(
+                    lig.chamada)):
             return
         self._receber_video_em_segundo_plano(cid, lig)
         if lig.camera_nome is not None:
@@ -773,6 +1767,8 @@ class ChamadasWhatsApp:
 
     def _receber_video(self, cid, lig):
         """DLL -> decodificador -> a janela."""
+        if lig.chamada.grupo and self._grupo_com_video(lig.chamada):
+            return self._receber_video_de_grupo(cid, lig)
         try:
             dec = self.video.Decodificador()
             while not lig.parar.is_set():
@@ -791,6 +1787,45 @@ class ChamadasWhatsApp:
         finally:
             lig.recebendo_video = False
             log.info("vídeo do outro lado encerrado")
+
+    def _receber_video_de_grupo(self, cid, lig):
+        """Chamada por link: o video de cada participante tem o seu
+        decodificador; a janela recebe uma imagem so, em grade."""
+        decodificadores, mosaico = {}, self.video.Mosaico()
+        try:
+            while not lig.parar.is_set():
+                lido = self.ponte.ler_video_de_participante(lig.call_id, 500)
+                if lido is False:
+                    break
+                if not lido:
+                    continue
+                quem, unidade = lido
+                dec = decodificadores.get(quem)
+                if dec is None:
+                    dec = decodificadores[quem] = self.video.Decodificador()
+                    log.info("chamada por link: vídeo de mais um "
+                             "participante (%d)", len(decodificadores))
+                    with self._trava:
+                        lig.video_de[quem] = len(lig.video_de) + 1
+                    self._avisar_e_guardar(
+                        lig, "Mais um participante ligou o vídeo.")
+                foco = lig.foco_video
+                for largura, altura, rgb in dec.decodificar(unidade):
+                    if not lig.chamada.video_remoto:
+                        self._marcar_video(cid, lig, video=True, remoto=True)
+                    if foco is not None:
+                        # só uma pessoa: o quadro dela como veio
+                        if quem == foco and self.destino_video is not None:
+                            self.destino_video(cid, largura, altura, rgb)
+                        continue
+                    imagem = mosaico.atualizar(quem, largura, altura, rgb)
+                    if imagem is not None and self.destino_video is not None:
+                        self.destino_video(cid, *imagem)
+        except Exception:
+            log.exception("erro ao receber o vídeo da chamada por link")
+        finally:
+            lig.recebendo_video = False
+            log.info("vídeo da chamada por link encerrado")
 
     def _iniciar_camera(self, cid, lig, nome):
         """Abre a camera `nome` (vazio = a primeira) e manda o video."""

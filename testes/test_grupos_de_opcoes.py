@@ -21,7 +21,9 @@ GRUPOS = {
         "calar_avisos_ao_gravar"},
     ("Mídias", "Chamadas de voz e vídeo"): {
         "chamada_eco", "chamada_ruido", "video_camera_ao_atender",
-        "chamada_retornar_sem_audio", "chamada_retorno"},
+        "chamada_retornar_sem_audio", "chamada_retorno",
+        "chamada_janela_ao_tocar", "avisar_chamadas_whatsapp",
+        "calar_avisos_em_chamada"},
     ("Mídias", "Download de mídias"): {
         "midias_baixar", "midias_limite_auto_mb", "midias_passo_progresso",
         "midias_confirmar_mb", "barra_de_progresso"},
@@ -29,7 +31,8 @@ GRUPOS = {
         "enter_audio", "enter_imagem", "enter_video", "enter_pdf"},
     ("Mídias", "Reprodução de áudio"): {
         "audio_janela", "audio_passo_velocidade", "audio_velocidade",
-        "falar_quem_toca", "falar_pulo_audio"},
+        "volume_reproducao", "falar_quem_toca", "falar_pulo_audio",
+        "esc_para_audio"},
     ("Mensagens", "Prévia de links"): {
         "previa_links", "previa_receber", "previa_enviar"},
 }
@@ -80,3 +83,32 @@ def test_mudar_o_passo_refaz_a_lista_de_velocidades(tmp_path, monkeypatch):
     assert mod.valor("audio_passo_velocidade") == 1.0
     assert list(vel.itens) != antes
     assert vel.GetSelection() >= 0
+
+
+def test_navegador_interno_tem_botao_proprio_com_a_frase(
+        tmp_path, monkeypatch):
+    mod = _modelo(tmp_path, monkeypatch)
+    assert "Navegador interno" in mod.grupos("Interface")
+    chaves = {"abrir_links_em", "navegador_lembrar_sites"}
+    assert {o.chave for o in mod.opcoes_do_grupo(
+        "Interface", "Navegador interno")} == chaves
+    assert not (chaves & {o.chave for o in mod.opcoes("Interface")})
+    perguntas, frases = [], []
+    pai = types.SimpleNamespace(
+        modelo=mod, fala=None, _espera=None,
+        _perguntar_apagar_sites=lambda dona=None: perguntas.append(dona),
+        _levar_sites=lambda dona=None: frases.append(dona))
+    dlg = ui.DialogoGrupoOpcoes(
+        pai, "Navegador interno",
+        mod.opcoes_do_grupo("Interface", "Navegador interno"))
+    assert set(dlg.caixas) == chaves
+    assert dlg.botao_frase is not None
+    # desmarcar o que o navegador lembra pergunta se apaga, com a janela do
+    # grupo como dona da pergunta
+    opcao = next(o for o in config.OPCOES
+                 if o.chave == "navegador_lembrar_sites")
+    caixa = dlg.caixas["navegador_lembrar_sites"]
+    caixa.SetValue(False)
+    dlg._ao_marcar(opcao, caixa)
+    assert perguntas == [dlg]
+    assert mod.valor("navegador_lembrar_sites") is False

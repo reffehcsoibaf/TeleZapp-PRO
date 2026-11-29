@@ -18,6 +18,7 @@ from telezapp import NOME, VERSAO, config
 from telezapp.midia import armazem
 from telezapp.nucleo import eventos as ev
 from telezapp.nucleo import mencoes as nucleo_mencoes
+from telezapp.nucleo import pastas as pastas_nucleo
 from telezapp.nucleo import modelos as m
 from telezapp.nucleo import localizacao, ponte_web_app, previa_links, robos
 from telezapp.nucleo.ia import catalogo
@@ -658,6 +659,9 @@ def converter(msg, conta_id, conversa_id, lidas_ate=0, nome_padrao=""):
         nome_arquivo=nome_arquivo, tamanho=tamanho, estado=estado,
         resposta_a=str(resposta_a) if resposta_a else "")
     nova.expira = m.expira_em(nova.data, prazo_da_mensagem(msg))
+    respostas = getattr(msg, "replies", None)
+    comentavel = respostas is not None and \
+        getattr(respostas, "comments", False) is True
     links, botoes, mencoes = extras_do_telegram(msg)
     m.guardar_extras(nova, links, botoes, mencoes,
                      acoes=entradas_do_telegram(links) + (
@@ -667,6 +671,12 @@ def converter(msg, conta_id, conversa_id, lidas_ate=0, nome_padrao=""):
     enquete = enquete_do_telegram(msg)
     if enquete:
         m.atualizar_extras(nova, enquete=enquete)
+    if getattr(msg, "fwd_from", None) is not None:
+        m.atualizar_extras(nova, encaminhada=True)
+    if comentavel:
+        # post de canal com comentarios (o canal tem grupo de discussao)
+        m.atualizar_extras(nova, comentavel=True, comentarios=int(
+            getattr(respostas, "replies", 0) or 0))
     if getattr(msg, "pinned", False) is True:
         m.atualizar_extras(nova, fixada=True)
     # o Telegram marca as mensagens que citam esta conta (@ ou nome)
@@ -1405,6 +1415,7 @@ class ProvedorTelegram(Provedor):
         # pasta de arquivadas (1): sao duas buscas. Quem diz se esta arquivada
         # e a propria conversa, nao a busca que a trouxe.
         vistas = set()
+        dialogos = []                  # o que as pastas precisam saber
         for pasta in (0, 1):
             async for d in self.cliente.iter_dialogs(
                     limit=LIMITE_CONVERSAS, folder=pasta):
@@ -1412,6 +1423,7 @@ class ProvedorTelegram(Provedor):
                 if cid in vistas:
                     continue
                 vistas.add(cid)
+                dialogos.append(self._dados_para_pastas(d, cid))
                 self._entidades[cid] = d.input_entity
                 c = m.Conversa(
                     conta_id=self.conta.id, id=cid,
@@ -1433,6 +1445,7 @@ class ProvedorTelegram(Provedor):
                     citacoes.get(cid, 0),
                     int(getattr(d.dialog, "unread_mentions_count", 0) or 0))
                 self._conversas[cid] = c
+                self._notar_chat_de_voz(cid, getattr(d, "entity", None))
                 self._pendencias[cid] = (
                     int(getattr(d.dialog, "unread_mentions_count", 0) or 0),
                     int(getattr(d.dialog, "unread_reactions_count", 0) or 0),
@@ -1450,9 +1463,136 @@ class ProvedorTelegram(Provedor):
         self.banco.salvar_conversas(lista)
         log.info("conversas: %d em %.2fs", len(lista),
                  time.perf_counter() - inicio)
+        await self._atualizar_pastas(dialogos)
         lista += [c for c in self._conversas.values() if c.tipo == "status"]
         self.barramento.publicar(ev.ConversasAtualizadas(self.conta.id, lista))
+        self._publicar_chats_de_voz()
         await self._atualizar_historias()
+
+    # ------------------------------------------------------------ pastas
+    def _dados_para_pastas(self, d, cid):
+        ent = getattr(d, "entity", None)
+        usuario = bool(getattr(d, "is_user", False))
+        return {"id": cid, "usuario": usuario,
+                "contato": bool(getattr(ent, "contact", False)),
+                "bot": bool(getattr(ent, "bot", False)) and usuario,
+                "grupo": bool(getattr(d, "is_group", False)),
+                "canal": bool(getattr(d, "is_channel", False)) and not
+                bool(getattr(d, "is_group", False)),
+                "silenciada": silencio_do_dialogo(d) != 0.0,
+                "nao_lida": bool(d.unread_count) or bool(
+                    getattr(d.dialog, "unread_mark", False)),
+                "arquivada": getattr(d, "folder_id", None) == 1}
+
+    def pastas(self):
+        return list(getattr(self, "_pastas", []))
+
+    def pode_editar_pastas(self):
+        return True
+
+    def definir_pasta(self, conversa_id, pasta_id, incluir):
+        entidade = self._entidades.get(conversa_id)
+        if entidade is None:
+            return False, "Não achei esta conversa no Telegram."
+        try:
+            return self._executar(self._definir_pasta(
+                entidade, conversa_id, str(pasta_id), bool(incluir)))
+        except Exception as e:
+            log.warning("pasta do Telegram não mudou: %s: %s",
+                        type(e).__name__, str(e)[:120])
+            return False, "O Telegram não aceitou a mudança da pasta."
+
+    async def _definir_pasta(self, entidade, cid, pasta_id, incluir):
+        from telethon import utils
+        from telethon.tl import types as tipos
+        from telethon.tl.functions.messages import (
+            GetDialogFiltersRequest, UpdateDialogFilterRequest)
+        resposta = await self.cliente(GetDialogFiltersRequest())
+        f = next((x for x in getattr(resposta, "filters", resposta)
+                  if isinstance(x, tipos.DialogFilter)
+                  and str(x.id) == pasta_id), None)
+        if f is None:
+            return False, ("Não achei a pasta (pastas compartilhadas não "
+                           "podem ser mudadas aqui).")
+
+        def sem(lista):
+            return [p for p in lista
+                    if str(utils.get_peer_id(p)) != str(cid)]
+        f.exclude_peers = sem(f.exclude_peers)
+        if incluir:
+            if not any(str(utils.get_peer_id(p)) == str(cid)
+                       for p in f.include_peers):
+                f.include_peers = list(f.include_peers) + [entidade]
+        else:
+            f.include_peers = sem(f.include_peers)
+            f.pinned_peers = sem(f.pinned_peers)
+            if any(getattr(f, k, False) for k in (
+                    "contacts", "non_contacts", "groups", "broadcasts",
+                    "bots")):
+                # a pasta pega a conversa por regra: tira por exclusao
+                f.exclude_peers = list(f.exclude_peers) + [entidade]
+        await self.cliente(UpdateDialogFilterRequest(id=f.id, filter=f))
+        novas = []
+        for i, nome, conjunto in getattr(self, "_pastas", []):
+            if i == pasta_id:
+                conjunto = set(conjunto)
+                (conjunto.add if incluir else conjunto.discard)(str(cid))
+            novas.append((i, nome, conjunto))
+        self._pastas = novas
+        log.info("pasta do Telegram %s: conversa %s", pasta_id,
+                 "incluída" if incluir else "tirada")
+        return True, "Conversa %s a pasta." % (
+            "colocada na" if incluir else "tirada da")
+
+    async def _atualizar_pastas(self, dialogos):
+        """Le as pastas da conta e guarda, de cada uma, as conversas que ela
+        mostra. Falha aqui nao atrapalha a lista de conversas."""
+        try:
+            from telethon import utils
+            from telethon.tl import types as tipos
+            from telethon.tl.functions.messages import GetDialogFiltersRequest
+            resposta = await self.cliente(GetDialogFiltersRequest())
+            filtros = getattr(resposta, "filters", resposta)
+
+            def ids(pessoas):
+                saida = []
+                for p in pessoas or ():
+                    try:
+                        saida.append(str(utils.get_peer_id(p)))
+                    except Exception:
+                        pass
+                return saida
+
+            pastas = []
+            for f in filtros:
+                if not isinstance(f, (tipos.DialogFilter,
+                                      tipos.DialogFilterChatlist)):
+                    continue            # "todas as conversas" nao e pasta
+                titulo = getattr(f, "title", "")
+                titulo = getattr(titulo, "text", titulo)
+                dados = {
+                    "id": str(f.id), "nome": titulo or "Pasta sem nome",
+                    "incluir": ids(getattr(f, "include_peers", ())) +
+                    ids(getattr(f, "pinned_peers", ())),
+                    "excluir": ids(getattr(f, "exclude_peers", ()))}
+                for campo, chave in (
+                        ("contacts", "contatos"),
+                        ("non_contacts", "nao_contatos"),
+                        ("groups", "grupos"), ("broadcasts", "canais"),
+                        ("bots", "bots"),
+                        ("exclude_muted", "sem_silenciadas"),
+                        ("exclude_read", "sem_lidas"),
+                        ("exclude_archived", "sem_arquivadas")):
+                    dados[chave] = bool(getattr(f, campo, False))
+                p = pastas_nucleo.pasta_de_dados(dados)
+                pastas.append((p["id"], p["nome"],
+                               pastas_nucleo.membros(p, dialogos)))
+            if pastas != getattr(self, "_pastas", None):
+                log.info("pastas do Telegram: %s", [
+                    (n, len(c)) for _i, n, c in pastas])
+            self._pastas = pastas
+        except Exception:
+            log.exception("não consegui ler as pastas do Telegram")
 
     PODE_TEMPORARIAS = True
 
@@ -1924,13 +2064,28 @@ class ProvedorTelegram(Provedor):
             if acao.get("modo") == "convite":
                 r = await self.cliente(functions.messages.CheckChatInviteRequest(
                     acao["codigo"]))
+                tipo_da_resposta = type(r).__name__
                 if isinstance(r, T.ChatInviteAlready):
-                    return {"nome": nome_de(r.chat), "membros": 0,
-                            "descricao": "", "ja_participa": True}
-                return {"nome": r.title,
-                        "membros": int(r.participants_count or 0),
+                    return {"nome": nome_de(getattr(r, "chat", None)),
+                            "membros": 0, "descricao": "",
+                            "ja_participa": True}
+                # ChatInvite traz o titulo; ChatInvitePeek (canal que da para
+                # espiar sem entrar) traz so o `chat`: nada daqui pode
+                # supor um campo que a resposta nao tenha
+                nome = getattr(r, "title", None) or \
+                    nome_de(getattr(r, "chat", None)) or "este grupo ou canal"
+                membros = getattr(r, "participants_count", None)
+                if membros is None:
+                    membros = getattr(getattr(r, "chat", None),
+                                      "participants_count", 0)
+                return {"nome": nome, "membros": int(membros or 0),
                         "descricao": getattr(r, "about", "") or "",
-                        "ja_participa": False}
+                        "ja_participa": False,
+                        "tipo": "canal" if getattr(r, "broadcast", False)
+                        or (tipo_da_resposta == "ChatInvitePeek"
+                            and getattr(getattr(r, "chat", None),
+                                        "broadcast", False))
+                        else ""}
             ent = await self.cliente.get_entity(acao["usuario"])
             if isinstance(ent, T.User):
                 # nao e grupo nem canal: a janela abre a conversa (e, num
@@ -1941,7 +2096,12 @@ class ProvedorTelegram(Provedor):
                 getattr(ent, "participants_count", 0) or 0), "descricao": "",
                 "ja_participa": bool(not getattr(ent, "left", True))}
         except Exception as e:
-            log.info("prévia do convite falhou: %s", type(e).__name__)
+            # o texto do erro diz qual campo faltou (um AttributeError so com
+            # o tipo nao dizia nada); o codigo do convite nao entra no log
+            log.warning("prévia do convite falhou: %s: %s (modo %s)",
+                        type(e).__name__, e, acao.get("modo"),
+                        exc_info=isinstance(e, (AttributeError, TypeError,
+                                                 KeyError)))
             return {"erro": motivo_do_convite(e)}
 
     def entrar_no_grupo(self, msg, acao):
@@ -2866,12 +3026,53 @@ class ProvedorTelegram(Provedor):
         self._entidades[cid] = self._entidades.get(str(chat))
         return conv
 
-    @staticmethod
-    def _resposta_em(conversa_id, resposta_a):
+    PODE_COMENTAR = True
+
+    def comentarios_de(self, conversa_id, post_id, resumo=""):
+        """Abre os comentarios de um post de canal: (True, "", Conversa) ou
+        (False, texto, None). Os comentarios moram no grupo de discussao do
+        canal, numa conversa propria (`canal#c<post>`, escondida da lista
+        como as de topicos) que le e responde a mensagem do post la."""
+        try:
+            return self._executar(self._comentarios_de(
+                str(conversa_id), int(post_id), resumo))
+        except Exception as e:
+            log.warning("comentários não abertos: %s: %s",
+                        type(e).__name__, str(e)[:120])
+            return False, "Este post não aceita comentários.", None
+
+    async def _comentarios_de(self, canal, post, resumo):
+        from telethon.tl import functions
+        ent = await self._entidade(canal)
+        r = await self.cliente(functions.messages.GetDiscussionMessageRequest(
+            peer=ent, msg_id=post))
+        if not r.messages:
+            return False, "Este post não tem grupo de comentários.", None
+        topo = r.messages[0]
+        grupo = await self.cliente.get_input_entity(topo.peer_id)
+        cid = "%s%sc%d" % (canal, SEPARADOR_TOPICO, post)
+        nome = ("Comentários de %s" % resumo) if resumo \
+            else "Comentários do post"
+        conv = m.Conversa(self.conta.id, cid, nome, self.servico, "grupo")
+        self._conversas[cid] = conv
+        self._entidades[cid] = grupo
+        if not hasattr(self, "_topo_dos_comentarios"):
+            self._topo_dos_comentarios = {}
+        self._topo_dos_comentarios[cid] = int(topo.id)
+        log.info("comentários do post %d: %d no grupo de discussão", post,
+                 int(getattr(getattr(topo, "replies", None), "replies", 0)
+                     or 0))
+        return True, "", conv
+
+    def _resposta_em(self, conversa_id, resposta_a):
         """A que mensagem a nova responde: a escolhida ou, na conversa de um
-        topico (fora o Geral), o proprio topico, que e onde ela vai cair."""
+        topico (fora o Geral), o proprio topico, que e onde ela vai cair; nos
+        comentarios de um post, a mensagem do post no grupo de discussao."""
         if resposta_a:
             return int(resposta_a)
+        topo = getattr(self, "_topo_dos_comentarios", {}).get(conversa_id)
+        if topo:
+            return topo
         topico = separar_topico(conversa_id)[1]
         return topico if topico > TOPICO_GERAL else None
 
@@ -2906,7 +3107,11 @@ class ProvedorTelegram(Provedor):
         nome = conv.nome if conv else ""
         msgs = []
         topico = separar_topico(conversa_id)[1]
-        if topico > TOPICO_GERAL:
+        topo = getattr(self, "_topo_dos_comentarios", {}).get(conversa_id)
+        if topo:
+            fonte = self.cliente.iter_messages(ent, limit=limite,
+                                               reply_to=topo)
+        elif topico > TOPICO_GERAL:
             fonte = self.cliente.iter_messages(ent, limit=limite,
                                                reply_to=topico)
         else:
@@ -3190,7 +3395,11 @@ class ProvedorTelegram(Provedor):
             lidas_ate = conv.lidas_ate if conv else 0
             nome = conv.nome if conv else ""
             topico = separar_topico(conversa_id)[1]
-            if topico > TOPICO_GERAL:
+            topo = getattr(self, "_topo_dos_comentarios", {}).get(conversa_id)
+            if topo:
+                fonte = self.cliente.iter_messages(
+                    ent, limit=limite, offset_id=ancora, reply_to=topo)
+            elif topico > TOPICO_GERAL:
                 fonte = self.cliente.iter_messages(
                     ent, limit=limite, offset_id=ancora, reply_to=topico)
             else:
@@ -3311,11 +3520,37 @@ class ProvedorTelegram(Provedor):
         finally:
             f.close()
 
-    def enviar_texto(self, conversa_id, texto, resposta_a="", mencoes=None):
+    def enviar_texto(self, conversa_id, texto, resposta_a="", mencoes=None,
+                     encaminhada=False):
         self._agendar(self._enviar(conversa_id, texto, resposta_a, mencoes))
 
     # ------------------------------------------------ mensagens agendadas
     PODE_AGENDAR = True
+
+    # encaminhar de verdade: o Telegram mostra "Encaminhada de ..."
+    PODE_ENCAMINHAR_ORIGINAL = True
+
+    def encaminhar_original(self, conversa_id, origem_conversa_id, msg_id):
+        self._agendar(self._encaminhar_original(conversa_id,
+                                                origem_conversa_id, msg_id))
+
+    async def _encaminhar_original(self, conversa_id, origem_id, msg_id):
+        inicio = time.perf_counter()
+        try:
+            destino = await self._entidade(conversa_id)
+            origem = await self._entidade(origem_id)
+            enviada = await self.cliente.forward_messages(
+                destino, int(msg_id), origem)
+            if isinstance(enviada, (list, tuple)):
+                enviada = enviada[0]
+        except Exception as e:
+            log.warning("encaminhar falhou: %s", type(e).__name__)
+            self.barramento.publicar(ev.EnvioFalhou(
+                self.conta.id, conversa_id, "", _motivo(e),
+                devolver_texto=False))
+            return
+        log.info("mensagem encaminhada em %.2fs", time.perf_counter() - inicio)
+        await self._registrar_enviada(enviada, conversa_id)
 
     def agendar_texto(self, conversa_id, texto, quando, resposta_a="",
                       mencoes=None):
@@ -3470,7 +3705,7 @@ class ProvedorTelegram(Provedor):
         await self._registrar_enviada(enviada, conversa_id)
 
     def enviar_arquivo(self, conversa_id, anexo, legenda="", resposta_a="",
-                       mencoes=None):
+                       mencoes=None, encaminhada=False):
         self._agendar(self._enviar_arquivo(conversa_id, anexo, legenda,
                                            resposta_a, mencoes))
 
@@ -3557,6 +3792,8 @@ class ProvedorTelegram(Provedor):
         if conversa_id.startswith(PREFIXO_STATUS):
             await self._ver_historias(conversa_id)
             return
+        if conversa_id in getattr(self, "_topo_dos_comentarios", {}):
+            return              # comentarios: nao ha o que marcar como lido
         ent = await self._entidade(conversa_id)
         topico = separar_topico(conversa_id)[1]
         conv = self._conversas.get(conversa_id)
@@ -3769,6 +4006,82 @@ class ProvedorTelegram(Provedor):
         if await chamadas.iniciar():
             self._chamadas = chamadas
 
+    # ------------------------------ chat de voz e lives (experimental)
+    def _notar_chat_de_voz(self, cid, entidade):
+        """O Telegram marca `call_active` nos grupos e canais com chat de
+        voz ou live em andamento (recurso experimental: so a lista usa)."""
+        if getattr(entidade, "call_active", False):
+            self._vozes_novas = getattr(self, "_vozes_novas", {})
+            self._vozes_novas[cid] = bool(getattr(entidade, "broadcast",
+                                                  False))
+
+    def _publicar_chats_de_voz(self):
+        for cid, ao_vivo in getattr(self, "_vozes_novas", {}).items():
+            self.barramento.publicar(ev.ChatDeVozAtivo(
+                self.conta.id, cid, True, ao_vivo))
+        self._vozes_novas = {}
+
+    @property
+    def suporta_chat_de_voz(self):
+        g = self._chamadas.grupo if self._chamadas is not None else None
+        return g is not None and g.disponivel
+
+    def _comando_de_chat_de_voz(self, nome_metodo, conversa_id, *args):
+        chat = self._chat(conversa_id)
+        if not self.suporta_chat_de_voz or chat is None or chat >= 0:
+            self._avisar("O chat de voz não está disponível nesta conversa.")
+            return
+        self._agendar(getattr(self._chamadas.grupo, nome_metodo)(
+            chat, *args))
+
+    def entrar_chat_de_voz(self, conversa_id, microfone="", saida="",
+                           criar=False):
+        """`criar`: se ainda nao ha chat de voz, INICIA um (avisa os
+        membros; a janela sempre pergunta antes)."""
+        self._comando_de_chat_de_voz("entrar", conversa_id, microfone, saida,
+                                     bool(criar))
+
+    def camera_chat_de_voz(self, ligar, nome=""):
+        if self.suporta_chat_de_voz:
+            g = self._chamadas.grupo
+            self._agendar(g.ligar_camera(nome) if ligar
+                          else g.desligar_camera())
+
+    def tela_chat_de_voz(self, acao, nome="", com_som=True):
+        """acao: "ligar", "trocar" ou "parar"."""
+        if not self.suporta_chat_de_voz:
+            return
+        g = self._chamadas.grupo
+        if acao == "parar":
+            self._agendar(g.parar_tela())
+        elif acao == "trocar":
+            self._agendar(g.trocar_tela(nome))
+        else:
+            self._agendar(g.compartilhar_tela(nome, bool(com_som)))
+
+    def som_pc_chat_de_voz(self, ligar, saida=""):
+        if self.suporta_chat_de_voz:
+            g = self._chamadas.grupo
+            self._agendar(g.compartilhar_som(saida) if ligar
+                          else g.parar_som())
+
+    def sair_chat_de_voz(self):
+        if self.suporta_chat_de_voz:
+            self._agendar(self._chamadas.grupo.sair())
+
+    def silenciar_chat_de_voz(self, mudo):
+        if self.suporta_chat_de_voz:
+            self._agendar(self._chamadas.grupo.silenciar(bool(mudo)))
+
+    def levantar_mao_chat_de_voz(self, sim):
+        if self.suporta_chat_de_voz:
+            self._agendar(self._chamadas.grupo.levantar_mao(bool(sim)))
+
+    def trocar_dispositivos_chat_de_voz(self, microfone="", saida=""):
+        if self.suporta_chat_de_voz:
+            self._agendar(self._chamadas.grupo.trocar_dispositivos(
+                microfone, saida))
+
     async def _nome_da_conversa(self, chat_id):
         conv = self._conversas.get(str(chat_id))
         if conv is not None and conv.nome:
@@ -3856,6 +4169,14 @@ class ProvedorTelegram(Provedor):
 
     def encerrar_chamada(self, conversa_id):
         self._comando_de_chamada("encerrar", conversa_id)
+
+    def recusar_chamada_em_espera(self, conversa_id):
+        self._comando_de_chamada("recusar_espera", conversa_id)
+
+    def aceitar_chamada_em_espera(self, conversa_id, microfone="", saida="",
+                                  camera=None):
+        self._comando_de_chamada("aceitar_espera", conversa_id, microfone,
+                                 saida, camera)
 
     def silenciar_chamada(self, conversa_id, silenciar):
         self._comando_de_chamada("silenciar", conversa_id, silenciar)
@@ -4095,13 +4416,15 @@ class ProvedorTelegram(Provedor):
         self.barramento.publicar(ev.MensagemNova(nova, conv))
 
     async def _ao_mensagens_apagadas(self, evento):
-        """Mensagens apagadas em outro aparelho (ou por quem as enviou)."""
+        """Mensagens apagadas em outro aparelho (ou por quem as enviou).
+        Minha, conta a opcao `manter_apagadas_no_celular`; de outra pessoa,
+        conta `manter_apagadas` (mesma regra do WhatsApp)."""
         chat = getattr(evento, "chat_id", None)
         conversa = str(chat) if chat else None
         for x in self.banco.mensagens_por_id(
                 self.conta.id, evento.deleted_ids, conversa):
-            if m.MANTER["apagadas"] and not x.minha:
-                # opcao "manter as apagadas": fica guardada, so marcada
+            if m.MANTER["do_celular" if x.minha else "apagadas"]:
+                # opcao de manter: fica guardada, so marcada
                 m.atualizar_extras(x, apagada_pelo_autor=True)
                 self.banco.salvar_mensagens([x])
                 self.barramento.publicar(ev.MensagemAtualizada(
@@ -4109,6 +4432,51 @@ class ProvedorTelegram(Provedor):
                 continue
             self.barramento.publicar(ev.MensagemApagadaNoCelular(
                 self.conta.id, x.conversa_id, x.id))
+
+    # Diferente do WhatsApp: o Telegram guarda o historico no servidor, entao
+    # limpar/apagar na conta vale para todos os aparelhos ligados a ela (nao
+    # so "o celular"), na hora, sem precisar do celular aberto.
+    APAGA_NA_CONTA = True
+
+    # O Telegram deixa, pelo mesmo pedido, apagar tambem para quem mais esta
+    # na conversa: sempre em privado; em grupo/canal, so com direitos de
+    # administrador (o servico recusa sem eles).
+    APAGA_PARA_TODOS = True
+
+    def apagar_conversa(self, conversa_id, ultima=None, para_todos=False):
+        self._agendar(self._apagar_historico(
+            conversa_id, just_clear=False, para_todos=para_todos))
+        return True
+
+    def limpar_conversa(self, conversa_id, ultima=None, para_todos=False):
+        self._agendar(self._apagar_historico(
+            conversa_id, just_clear=True, para_todos=para_todos))
+        return True
+
+    async def _apagar_historico(self, conversa_id, just_clear,
+                                para_todos=False):
+        """`just_clear` True limpa as mensagens e mantem o dialogo; False tira
+        o dialogo da lista (sem sair do grupo/canal: so para quando a acao e
+        apagar a conversa, nao sair). `revoke` (para_todos) tira o historico
+        tambem de quem mais esta na conversa; a pessoa so pede isso de forma
+        explicita. Se o Telegram recusar com para_todos (falta de direitos no
+        grupo/canal), tenta de novo so na conta, para a parte daqui nao ficar
+        pela metade."""
+        from telethon.tl.functions.messages import DeleteHistoryRequest
+        ent = await self._entidade(conversa_id)
+        try:
+            await self.cliente(DeleteHistoryRequest(
+                ent, max_id=0, just_clear=just_clear, revoke=para_todos))
+        except Exception:
+            log.exception("apagar/limpar na conta do Telegram "
+                          "(para_todos=%s)", para_todos)
+            if para_todos:
+                try:
+                    await self.cliente(DeleteHistoryRequest(
+                        ent, max_id=0, just_clear=just_clear, revoke=False))
+                except Exception:
+                    log.exception("apagar/limpar na conta do Telegram "
+                                  "(repescagem só na conta)")
 
     def apagar_mensagem(self, mensagem, para_todos=False):
         """Apaga a mensagem no Telegram (para todos, ou so para mim onde o

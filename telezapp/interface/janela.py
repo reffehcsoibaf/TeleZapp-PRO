@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import types
 import time
 from datetime import datetime
 import traceback
@@ -23,16 +24,24 @@ import wx
 
 from telezapp import NOME, VERSAO, config
 from telezapp.acessibilidade.fala import (Fala, intervalo_do_tom_de_chamada,
-                                          INTERVALO_TOQUE_MS, bipe,
-                                          definir_sons, definir_tom_de_chamada)
+                                          INTERVALO_TOQUE_MS,
+                                          PAUSA_ENTRE_TOQUES_MS, bipe,
+                                          definir_sem_cortar, definir_sons,
+                                          definir_tom_de_chamada,
+                                          duracao_do_som)
 from telezapp.interface import colagem, dialogos, robos, visualizadores
 from telezapp.interface import salvar as ui_salvar
 from telezapp.nucleo import agendamento as ag_nucleo
 from telezapp.nucleo import extensoes
-from telezapp.nucleo import copia_oficial, localizacao, silenciados
+from telezapp.nucleo import copia_oficial, localizacao, saude_dados, silenciados
 from telezapp.nucleo import links_externos, links_recebidos, resumo_midias
+from telezapp.nucleo import uso
+from telezapp.nucleo import uso_chamadas
+from telezapp.nucleo import ritmo_de_envio as ritmo
 from telezapp.nucleo.links_externos import motivo_de_nao_achar
 from telezapp.interface import emojis as ui_emojis
+from telezapp.interface.chat_de_voz import DialogoChatDeVoz
+from telezapp.interface.convidar import DialogoConvidar
 from telezapp.interface import enquete as ui_enquete
 from telezapp.interface import nova_enquete as ui_nova_enquete
 from telezapp.interface import ortografia as ui_ortografia
@@ -47,6 +56,7 @@ from telezapp.interface.busca_canais import DialogoBuscaDeCanais
 from telezapp.interface.busca_global import DialogoBuscaGlobal
 from telezapp.nucleo import busca as busca_nucleo
 from telezapp.nucleo import filtros_personalizados as filtros_nucleo
+from telezapp.nucleo import pastas as pastas_nucleo
 from telezapp.nucleo import busca_global as busca_global_nucleo
 from telezapp.interface import dispositivos as ui_dispositivos
 from telezapp.midia import armazem
@@ -56,15 +66,17 @@ from telezapp.midia import envio
 from telezapp.midia import prioridade
 from telezapp.provedores import chamadas_whatsapp
 from telezapp.midia import velocidade as vel
-from telezapp.midia.gravador import (MICROFONE, SOM_E_MICROFONE,
-                                     SOM_INTERNO, ErroGravacao, Gravador,
-                                     gravando_agora)
+from telezapp.midia.gravador import (LONGA_PARA_CODIFICAR_NA_HORA, MICROFONE,
+                                     SOM_E_MICROFONE, SOM_INTERNO,
+                                     ErroGravacao, Gravador, gravando_agora,
+                                     parar_em_segundo_plano)
 from telezapp.interface.localizacao import DialogoLocalizacao
 from telezapp.provedores.base import APAGAR_PENDENTE
 from telezapp.midia.reprodutor import (FormatoNaoSuportado, Reprodutor,
                                        formatar_tempo)
 from telezapp.nucleo import chamadas as ch
-from telezapp.provedores.base import ErroPerfil, ErroPrivacidade
+from telezapp.nucleo import chat_de_voz as cv
+from telezapp.provedores.base import ErroMidia, ErroPerfil, ErroPrivacidade
 from telezapp.nucleo import atualizacao
 from telezapp.nucleo import atualizador
 from telezapp.nucleo import inicializacao
@@ -76,6 +88,7 @@ from telezapp.nucleo.ia import cofre as cofre_ia
 from telezapp.nucleo.ia import prompts as prompts_ia
 from telezapp.nucleo.ia.cabecalho_de_bot import sem_cabecalho_de_idiomas
 from telezapp.nucleo.ia import servico as servico_ia
+from telezapp.nucleo.ia import provedores as prov_ia
 from telezapp.nucleo.ia.provedores import ErroIA
 from telezapp.nucleo import backup
 from telezapp.nucleo import codigo_secreto
@@ -99,6 +112,11 @@ from telezapp.nucleo import paginas
 from telezapp.nucleo.midias import TEXTO_LIMPA
 
 log = logging.getLogger("telezapp.janela")
+
+# reações da chamada por link (o WhatsApp aceita qualquer emoji)
+REACOES_DA_CHAMADA = (("👍", "curti"), ("❤️", "coração"), ("😂", "risada"),
+                      ("😮", "surpresa"), ("😢", "tristeza"),
+                      ("🙏", "obrigado"), ("👏", "palmas"), ("🎉", "festa"))
 
 INTERVALO_VIGIA_TRANCADAS_MS = 1000
 
@@ -200,6 +218,33 @@ def texto_da_ajuda(registro):
             "Configurações, Atalhos.\n\n" + AJUDA_OUTRAS_TECLAS + AJUDA_FIM)
 
 
+TEXTO_PERGUNTA_USO = (
+    "Quer ajudar a melhorar o TeleZapp PRO compartilhando informações de uso com "
+    "o desenvolvedor? É opcional.\n\n"
+    "O que é enviado, no máximo uma vez por dia: a versão do programa e do "
+    "Windows, o leitor de tela, quantas contas de cada serviço, uma faixa da "
+    "quantidade de conversas, os recursos experimentais ligados, o tempo que "
+    "o programa levou para abrir e para atualizar as conversas, e o nome e o "
+    "tempo das ações que demoraram ou deram erro, e quantas vezes a janela "
+    "ficou sem responder por mais de 0,2 s (só a contagem e o pior tempo). "
+    "Também vão dados técnicos: "
+    "quedas de conexão e a causa, quantos avisos e erros o registro teve (só "
+    "a contagem por módulo), se o banco de conversas estava inteiro ao abrir "
+    "e a faixa do tamanho dele, se a vez anterior terminou sem fechar e as "
+    "versões do Python e das bibliotecas. Também vai uma amostra, de até 10 "
+    "por dia, das chamadas que você fez ou recebeu: se foi voz, vídeo ou "
+    "grupo, como terminou, quanto demorou, o codec, a plataforma e a versão "
+    "do WhatsApp de quem ligou. Serve para achar o que fica lento ou falha "
+    "em outros computadores.\n\n"
+    "O que nunca é enviado: mensagens, nomes, telefones, ids de conversa e "
+    "de chamada, arquivos, textos de erro e registros (logs). O identificador é sorteado "
+    "e não tem ligação com suas contas.\n\n"
+    "Enquanto você não decidir, nada é enviado. Esc deixa para depois: a "
+    "pergunta volta numa versão futura. Não compartilhar encerra o assunto. "
+    "Dá para mudar quando quiser em Configurações, Avançado, Compartilhar "
+    "informações de uso. Em Ajuda, Ver o que o compartilhamento de uso envia, "
+    "você vê o texto exato.")
+
 LIMITE_LENTO_S = 0.2     # tratador que demora mais que isso vai para o registro
 
 
@@ -209,18 +254,81 @@ def seguro(funcao):
     que o leitor de tela sente como "pensando")."""
     def interno(*args, **kwargs):
         inicio = time.perf_counter()
+        espera = uso.espera_acumulada()
         try:
             return funcao(*args, **kwargs)
         except Exception:
             log.error("erro em %s:\n%s", funcao.__name__,
                       traceback.format_exc())
+            uso.registrar_erro(funcao.__name__)
         finally:
-            gasto = time.perf_counter() - inicio
+            # sem o tempo em que um menu ou uma janela ficou aberta
+            # esperando a pessoa
+            gasto = uso.tempo_de_trabalho(inicio, espera)
             if gasto > LIMITE_LENTO_S:
                 log.warning("lento: %s demorou %.2f s", funcao.__name__,
                             gasto)
+                uso.registrar_lento(funcao.__name__, gasto)
     interno.__name__ = funcao.__name__
     return interno
+
+
+_espera_contada = False
+
+
+def _contar_espera_da_pessoa():
+    """Menus de contexto e janelas modais só voltam quando a pessoa escolhe:
+    esse tempo não é do programa e sai da medida dos tratadores (uso.py).
+    Troca os métodos do wx uma única vez, para valer em todo o programa."""
+    global _espera_contada
+    if _espera_contada:
+        return
+    _espera_contada = True
+
+    def envolver(original):
+        def com_espera(self, *args, **kwargs):
+            with uso.esperando():
+                return original(self, *args, **kwargs)
+        com_espera._conta_espera = True
+        com_espera.__name__ = getattr(original, "__name__", "espera")
+        return com_espera
+    for classe, metodo in ((getattr(wx, "Dialog", None), "ShowModal"),
+                           (getattr(wx, "Window", None), "PopupMenu")):
+        original = getattr(classe, metodo, None)
+        if original is not None:
+            setattr(classe, metodo, envolver(original))
+    for nome in ("MessageBox", "GetTextFromUser", "GetPasswordFromUser",
+                 "GetSingleChoice", "GetSingleChoiceIndex",
+                 "GetNumberFromUser"):
+        original = getattr(wx, nome, None)
+        if original is None:
+            continue
+
+        def funcao(*args, __o=original, **kwargs):
+            with uso.esperando():
+                return __o(*args, **kwargs)
+        funcao.__name__ = nome
+        setattr(wx, nome, funcao)
+
+
+class RelogioDePulso(wx.Timer):
+    """Bate na thread da janela; o atraso das batidas é o tempo que a janela
+    ficou sem responder (uso.Pulso)."""
+    def __init__(self):
+        super().__init__()
+        self._pulso = uso.Pulso()
+
+    def Notify(self):
+        try:
+            atraso = self._pulso.bater()
+            if atraso:
+                log.warning("janela travada por %.2f s", atraso)
+        except Exception:
+            pass
+
+    def iniciar(self):
+        self._pulso = uso.Pulso()
+        self.Start(int(uso.PULSO_S * 1000))
 
 
 def emoji_falado(simbolo):
@@ -346,9 +454,33 @@ class _IaParaConfig:
         return list((self.j.cfg.get("ia_lista_modelos") or {}).get(
             provedor, []))
 
-    def obter_modelos(self, provedor, chave):
+    def url_personalizada(self):
+        return self.j.cfg.get("ia_url_personalizada") or ""
+
+    def _com_url(self, provedor, url):
+        """No provedor personalizado, vale o endereco digitado na janela
+        durante o pedido (e o guardado volta depois). Devolve o erro, se o
+        endereco nao serve."""
+        if provedor != cat_ia.PERSONALIZADO:
+            return ""
+        if not prov_ia.definir_url_personalizada(url):
+            return ("O endereço precisa começar com https:// (ou http:// "
+                    "para este computador, como o Ollama) e não pode ter "
+                    "usuário, senha nem parâmetros.")
+        return ""
+
+    def _voltar_url(self, provedor):
+        if provedor == cat_ia.PERSONALIZADO:
+            prov_ia.definir_url_personalizada(self.url_personalizada())
+
+    def obter_modelos(self, provedor, chave, url=""):
         """(True, [modelos]) ou (False, texto do erro); guarda a lista."""
         chave = chave.strip() or self.j.cofre_ia.obter(provedor)
+        if provedor == cat_ia.PERSONALIZADO and not chave:
+            chave = prov_ia.SEM_CHAVE
+        erro = self._com_url(provedor, url)
+        if erro:
+            return False, erro
         try:
             lista = servico_ia.listar_modelos(provedor, chave)
         except ErroIA as e:
@@ -356,18 +488,25 @@ class _IaParaConfig:
         except Exception:
             log.exception("lista de modelos")
             return False, "Não consegui obter a lista de modelos."
+        finally:
+            self._voltar_url(provedor)
         listas = dict(self.j.cfg.get("ia_lista_modelos") or {})
         listas[provedor] = lista
         self.j.cfg.set("ia_lista_modelos", listas)
         return True, lista
 
-    def testar(self, provedor, chave, modelo):
+    def testar(self, provedor, chave, modelo, url=""):
         """(ok, texto) de um pedido minimo; usa a chave digitada ou, se o
         campo esta vazio, a guardada."""
         chave = chave.strip() or self.j.cofre_ia.obter(provedor)
+        if provedor == cat_ia.PERSONALIZADO and not chave:
+            chave = prov_ia.SEM_CHAVE      # servidor que nao pede chave
         if not chave:
             return False, "Digite uma chave para testar."
         modelo = modelo.strip() or cat_ia.PROVEDORES[provedor].modelo
+        erro = self._com_url(provedor, url)
+        if erro:
+            return False, erro
         try:
             servico_ia.testar(provedor, chave, modelo)
         except ErroIA as e:
@@ -375,6 +514,8 @@ class _IaParaConfig:
         except Exception:
             log.exception("teste do provedor de IA")
             return False, "O teste falhou."
+        finally:
+            self._voltar_url(provedor)
         return True, "%s respondeu: a chave e o modelo funcionam." % \
             cat_ia.PROVEDORES[provedor].nome
 
@@ -441,9 +582,61 @@ class _ServicoDoApp:
         return self.prov.permitir_escrita_do_robo(self.conversa_id)
 
 
+def _id_mais_antigo(novo, atual):
+    """True se o id `novo` e menor que o `atual` (ids numericos, como os do
+    Telegram, que crescem na ordem das mensagens). Outros ids: False."""
+    try:
+        return int(novo) < int(atual)
+    except (TypeError, ValueError):
+        return False
+
+
 def _chave_em_texto(conversa):
     """"conta|conversa": a chave guardada na ordem das fixadas."""
     return "%s|%s" % conversa.chave
+
+
+class FilaDeIA:
+    """Uma midia por vez: a proxima so comeca quando a anterior termina.
+
+    `acabou` tambem atende ao download cancelado ou com erro, que nao passa
+    pelo _ia_pronto.
+    """
+
+    def __init__(self, mensagens, ao_andar, ao_fim):
+        self.mensagens = list(mensagens)
+        self.total = len(self.mensagens)
+        self.feitas = 0
+        self.falhas = 0
+        self.atual = None
+        self.cancelada = False
+        self.ao_andar = ao_andar
+        self.ao_fim = ao_fim
+
+    def contem(self, chave):
+        return any(x.chave == chave for x in self.mensagens)
+
+    def proxima(self):
+        """Guarda e devolve a proxima mensagem, se houver."""
+        if self.cancelada or self.atual is not None or \
+                self.feitas >= self.total:
+            return None
+        self.atual = self.mensagens[self.feitas]
+        return self.atual
+
+    def acabou(self, falha=False):
+        if self.cancelada or self.atual is None:
+            return
+        self.atual = None
+        self.feitas += 1
+        self.falhas += 1 if falha else 0
+        self.ao_andar(self.feitas, self.total)
+        if self.feitas >= self.total:
+            self.ao_fim(self.falhas)
+
+    def cancelar(self):
+        self.cancelada = True
+        self.atual = None
 
 
 class Janela(wx.Frame):
@@ -482,6 +675,12 @@ class Janela(wx.Frame):
         self.filtro_tipo = self._filtro_tipo_salvo(cfg)
         self.filtro_conta = cfg.get("filtro_conta") or m.CONTA_TODAS
         self._opcoes_conta = []       # (valor, rotulo) da caixa de contas
+        # terceira caixa: pastas do Telegram / listas do WhatsApp da conta
+        # unica escolhida (nucleo/pastas.py)
+        self.filtro_pasta = ""
+        self._opcoes_pasta = []       # (valor, rotulo) da caixa de pastas
+        self._pastas_ids = {}         # pasta -> ids das conversas
+        self._conta_pasta = None      # conta a que a caixa se refere
         # filtros personalizados (nucleo/filtros_personalizados.py)
         self.filtros_pers = filtros_nucleo.normalizar(
             cfg.get("filtros_personalizados"))
@@ -502,6 +701,7 @@ class Janela(wx.Frame):
         self.rascunhos = {}           # texto nao enviado de cada conversa
         self.indice = {}              # chave -> Conversa
         self.previas = {}      # chave -> (data, trecho, autor, estado da ultima)
+        self._previa_ids = {}  # chave -> id da mensagem da previa (desempate)
         self._previas_lidas = False   # as do banco ja foram lidas?
         self.reacoes_novas = {}       # chave -> reacoes novas as minhas msgs
         self.quem_reagiu = {}         # chave -> [(quem, emoji)] dessas reacoes
@@ -527,16 +727,23 @@ class Janela(wx.Frame):
         self._carregando_membros = None
         self.cofre_ia = cofre_ia.Cofre(
             os.path.join(config.pasta_dados(), "ia_chaves.json"))
+        prov_ia.definir_url_personalizada(
+            self.cfg.get("ia_url_personalizada"))
         self._ocultas = []        # [(nome, janela)] escondidas pela pessoa
         self._ia_pendentes = {}   # chave da mensagem -> esperando o download
         self._copia_pendente = {}  # chave -> mensagem a copiar ao baixar
         self._ia_ocupadas = set()  # mensagens que a IA esta processando
         self._lote_resumo = None   # midias sendo processadas para um resumo
+        self._fila_ia = None      # fila manual de transcricao/descricao
         self._ia_do_lote = set()   # as dele: sem fala a cada uma
         self._ia_canceladas = set()  # esperavam a vez e nao devem mais sair
         self._ia_texto_ocupada = False     # redigir, resumir, corrigir
         self._ia_vagas = threading.Semaphore(2)    # pedidos automaticos
         self.avisos_de_chamada = {}   # (conta, chamada) -> janela de aviso
+        self.espera_de_chamada = None  # segunda chamada tocando (experimental)
+        self._encaminhando = False     # encaminhamento em lote em andamento
+        self._fila_enc = []            # envios esperando a vez (so na memoria)
+        self._enc = {}
         self._ultima_busca = None     # criterios da busca por criterios
         self._quadro_de_video_pendente = False
         self.presenca = None      # ev.Presenca (online / visto) da aberta
@@ -575,13 +782,30 @@ class Janela(wx.Frame):
         self._envio_falado = {}       # idem: ultimo marco falado
         self.estados = {}             # conta_id -> estado
         self.pareamentos = {}         # conta_id -> DialogoPareamento
+        # telefone do ultimo codigo pedido e o que refazer sozinho quando a
+        # conexao fechou antes do pedido (conta_id -> telefone)
+        self._telefone_do_codigo = {}
+        self._regerar_codigo = {}
         self.pareamento_recusado = set()
         self._migrar_estilo_antigo(cfg)
         self._proximo_chave = None    # audio que toca em sequencia
         self._seq_tocados = 0         # audios da sequencia atual, apos o 1o
         self.chamada = None           # nucleo.chamadas.Chamada em curso
+        self._toque_ultima_interacao = time.monotonic()
         self.dlg_chamada = None       # DialogoChamada aberto
+        self.em_andamento = {}        # (conta, grupo) -> id da chamada em
+        #                               grupo do WhatsApp que ainda dura
+        self.chat_voz = None          # nucleo.chat_de_voz.ChatDeVoz em curso
+        self.dlg_chat_voz = None      # DialogoChatDeVoz aberto
+        self.vozes = {}               # (conta, conversa) -> ao_vivo: tem chat
+        #                               de voz ou live em andamento
         self._gravacao_rapida = None  # {"gravador", "origem"} gravando por atalho
+        self._tempo_gravacao_titulo = None   # (segundos, pausada) no titulo
+        _contar_espera_da_pessoa()
+        self._pulso = RelogioDePulso()     # mede as travadas da janela
+        wx.CallAfter(self._pulso.iniciar)  # só com o laço de eventos rodando
+        self._timer_titulo_gravacao = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, self._tick_titulo_gravacao)
         self._busca_global_volta = None   # {"estado", "chave"}: Esc volta a ela
         self._bandeja = None          # icone da area de notificacao
         self._saindo = False          # True: fechar e sair de verdade
@@ -590,6 +814,7 @@ class Janela(wx.Frame):
         self._windows_ate = 0.0       # o Windows pediu para encerrar a sessao
         self._fora_do_alttab = False  # em segundo plano: so na barra de tarefas
         self._espera_de_versao = None   # temporizador da busca periodica
+        self._bancos_alertados = set()  # bancos ja avisados como danificados
         self._copia_conferida = None    # ver copia_oficial; None: ainda nao
         self._trava_da_copia = threading.Lock()
         self._versao_ja_avisada = ""    # nao repete a janela a cada consulta
@@ -685,6 +910,7 @@ class Janela(wx.Frame):
              "Ir para o filtro de &serviço ou conta\tAlt+4")
         item(m_ir, "ir_filtro_tipo",
              "Ir para o f&iltro de tipo de conversa\tAlt+5")
+        item(m_ir, "ir_pasta", "Ir para a caixa de pastas ou &listas\tAlt+6")
         m_tipos = wx.Menu()
         for valor, rotulo in m.FILTROS_TIPO:
             item(m_tipos, "tipo_" + valor, rotulo)
@@ -735,6 +961,7 @@ class Janela(wx.Frame):
 
         m_msg = wx.Menu()
         item(m_msg, "ver_enquete", "Ver e votar na enquete...")
+        item(m_msg, "comentarios", "Ver os comentários do post...")
         item(m_msg, "enviar_msg", "Enviar a mensagem digitada\tCtrl+Enter")
         item(m_msg, "enviar_local", "Enviar a minha &localização...")
         item(m_msg, "enviar_contatos", "Enviar con&tatos...")
@@ -747,6 +974,8 @@ class Janela(wx.Frame):
         item(m_msg, "copiar_conteudo",
              "Copiar a mídia ou escolher o que copiar...\tCtrl+Shift+C")
         item(m_msg, "copiar_ia", "Copiar a transcrição ou descrição")
+        item(m_msg, "transcrever_descrever",
+             "Transcrever o áudio ou descrever a mídia selecionada")
         item(m_msg, "detalhes", "&Detalhes\tAlt+Enter")
         item(m_msg, "editar_msg", "Edi&tar mensagem	F2")
         item(m_msg, "reagir", "Re&agir à mensagem...\tCtrl+Shift+G")
@@ -789,6 +1018,36 @@ class Janela(wx.Frame):
              "&Silenciar ou ativar o microfone\tCtrl+Shift+K")
         item(m_cham, "chamada_tempo", "&Falar há quanto tempo a chamada dura")
         item(m_cham, "chamada_desligar", "&Desligar\tCtrl+Shift+H")
+        m_cham.AppendSeparator()
+        item(m_cham, "chamada_link_entrar",
+             "Entrar em chamada por lin&k... (experimental)")
+        item(m_cham, "chamada_link_criar",
+             "Criar link de c&hamada de voz (experimental)")
+        item(m_cham, "chamada_link_criar_video",
+             "Criar link de chamada de víd&eo (experimental)")
+        item(m_cham, "chamada_sala",
+             "&Sala de espera da chamada por link... (experimental)")
+        item(m_cham, "chamada_aprovacao",
+             "Exigir aprovação para entrar pelo lin&k (liga ou desliga)")
+        item(m_cham, "chamada_reagir",
+             "&Reagir na chamada por link...")
+        item(m_cham, "chamada_mao",
+             "Levantar ou baixar a &mão na chamada por link")
+        item(m_cham, "chamada_maos",
+             "Dizer quem está com a mão levantada na chamada por link")
+        item(m_cham, "chamada_video_de",
+             "Escolher de quem ver o &vídeo na chamada por link...")
+        item(m_cham, "chamada_historico",
+             "Ver o histórico da chamada por link...")
+        item(m_cham, "chat_de_voz",
+             "&Entrar no chat de voz ou live desta conversa (experimental)")
+        item(m_cham, "chamada_adicionar",
+             "&Adicionar participantes à chamada (experimental)")
+        item(m_cham, "chat_de_voz_iniciar",
+             "&Iniciar um chat de voz nesta conversa (experimental)")
+        item(m_cham, "chat_de_voz_quem",
+             "Dizer &quem está falando no chat de voz")
+        item(m_cham, "chat_de_voz_sair", "Sair do &chat de voz")
         item(m_cham, "ver_chamadas", "Ver o &histórico de chamadas...")
 
         m_mid = wx.Menu()
@@ -813,6 +1072,8 @@ class Janela(wx.Frame):
              "Pausar ou continuar a gravação por atalho")
         item(m_mid, "gravar_descartar",
              "Descartar a gravação por atalho (sem enviar)")
+        item(m_mid, "gravar_tempo",
+             "Falar o tempo da gravação em andamento")
         item(m_mid, "gravar_mic_janela",
              "Gravar nota de voz em uma &janela...")
         item(m_mid, "gravar_som_janela",
@@ -838,6 +1099,10 @@ class Janela(wx.Frame):
         item(m_mid, "vel_escolher", "&Escolher a velocidade do áudio...")
         item(m_mid, "vel_passo",
              "Quanto a velocidade muda a cada &vez...")
+        item(m_mid, "volume_mais",
+             "Aumentar o volume das mensagens de voz em 5%")
+        item(m_mid, "volume_menos",
+             "Diminuir o volume das mensagens de voz em 5%")
         item(m_mid, "midias_limite",
              "&Tamanho máximo do download automático...")
         item(m_mid, "midias_confirmar",
@@ -887,6 +1152,7 @@ class Janela(wx.Frame):
         item(m_aj, "feedback", "&Feedback: relatar um problema ou sugerir "
                                "algo...")
         item(m_aj, "atualizacoes", "&Verificar atualizações...")
+        item(m_aj, "uso_dados", "Ver o que o compartilhamento de &uso envia...")
         item(m_aj, "exportar_logs", "E&xportar logs...")
         item(m_aj, "logs", "Abrir a pasta de &logs")
         item(m_aj, "pasta_sons", "Abrir a pasta de s&ons")
@@ -977,6 +1243,7 @@ class Janela(wx.Frame):
             "reconectar": lambda e: self._reconectar(),
             "ir_filtro_conta": lambda e: self._ir_filtro_conta(),
             "ir_filtro_tipo": lambda e: self._ir_filtro_tipo(),
+            "ir_pasta": lambda e: self._ir_pasta(),
             "buscar_conv": lambda e: self._ir_para(self.campo_busca, ""),
             "busca_criterios": lambda e: self._busca_por_criterios(),
             "busca_global": lambda e: self._busca_global(),
@@ -1050,9 +1317,11 @@ class Janela(wx.Frame):
             "atualizar": lambda e: self._atualizar_conversas(),
             "responder": lambda e: self._responder(),
             "responder_particular": lambda e: self._responder_em_particular(),
+            "comentarios": lambda e: self._ver_comentarios(),
             "copiar": lambda e: self._copiar(),
             "copiar_conteudo": lambda e: self._copiar_o_conteudo(),
             "copiar_ia": lambda e: self._copiar_texto_ia(),
+            "transcrever_descrever": lambda e: self._transcrever_descrever(),
             "encaminhar": lambda e: self._encaminhar(),
             "recompartilhar_status": lambda e: self._recompartilhar_status(),
             "editar_msg": lambda e: self._editar_mensagem(),
@@ -1085,6 +1354,7 @@ class Janela(wx.Frame):
             "ia_resumir_conv": lambda e: self._ia_resumir_conversa(),
             "gravar_pausa": lambda e: self._pausar_gravacao_rapida(),
             "gravar_descartar": lambda e: self._descartar_gravacao_rapida(),
+            "gravar_tempo": lambda e: self._falar_tempo_da_gravacao(),
             "abrir_atalhos": lambda e: self._configuracoes("Atalhos"),
             "gravar_mic_janela": lambda e: self._gravar(MICROFONE),
             "gravar_som_janela": lambda e: self._gravar(SOM_INTERNO),
@@ -1098,6 +1368,22 @@ class Janela(wx.Frame):
             "chamada_mudo": lambda e: self._alternar_mudo(),
             "chamada_tempo": lambda e: self._falar_tempo_da_chamada(),
             "chamada_desligar": lambda e: self._desligar_chamada(),
+            "chat_de_voz": lambda e: self._entrar_chat_de_voz(),
+            "chamada_adicionar": lambda e: self._adicionar_participantes(),
+            "chamada_link_entrar": lambda e: self._entrar_em_chamada_por_link(),
+            "chamada_link_criar": lambda e: self._criar_link_de_chamada(),
+            "chamada_sala": lambda e: self._sala_de_espera_da_chamada(),
+            "chamada_aprovacao": lambda e: self._alternar_aprovacao(),
+            "chamada_reagir": lambda e: self._reagir_na_chamada(),
+            "chamada_mao": lambda e: self._alternar_mao_na_chamada(),
+            "chamada_maos": lambda e: self._falar_maos_levantadas(),
+            "chamada_video_de": lambda e: self._escolher_video_da_chamada(),
+            "chamada_historico": lambda e: self._ver_historico_da_chamada(),
+            "chamada_link_criar_video":
+                lambda e: self._criar_link_de_chamada(video=True),
+            "chat_de_voz_iniciar": lambda e: self._iniciar_chat_de_voz(),
+            "chat_de_voz_quem": lambda e: self._quem_fala_no_chat_de_voz(),
+            "chat_de_voz_sair": lambda e: self._sair_chat_de_voz(),
             "abrir_midia": lambda e: self._abrir_midia(),
             "baixar_midia": lambda e: self._abrir_midia(abrir=False),
             "salvar_midia": lambda e: self._salvar_midia(),
@@ -1113,6 +1399,8 @@ class Janela(wx.Frame):
             "vel_normal": lambda e: self._aplicar_velocidade(1.0),
             "vel_escolher": lambda e: self._escolher_velocidade(),
             "vel_passo": lambda e: self._escolher_passo(),
+            "volume_mais": lambda e: self._mudar_volume(+5),
+            "volume_menos": lambda e: self._mudar_volume(-5),
             "midias_limite": lambda e: self._escolher_opcao(
                 "midias_limite_auto_mb"),
             "midias_confirmar": lambda e: self._escolher_opcao(
@@ -1122,6 +1410,7 @@ class Janela(wx.Frame):
             "guia": lambda e: mostrar_guia(self),
             "novidades": lambda e: self._abrir_pagina("novidades.html"),
             "feedback": lambda e: self._feedback(),
+            "uso_dados": lambda e: self._ver_uso(),
             "atualizacoes": lambda e: self._verificar_atualizacoes(),
             "instalar": lambda e: self._instalar(),
             "criar_portatil": lambda e: self._criar_portatil(),
@@ -1330,6 +1619,14 @@ class Janela(wx.Frame):
         if chave == "mostrar_janela":
             self._mostrar_da_bandeja()
             return
+        if self.espera_de_chamada is not None:
+            # segunda chamada tocando: atender troca de chamada e recusar
+            # recusa so a nova (nunca desliga a atual sem querer)
+            if chave == "atender_global":
+                self._aceitar_chamada_em_espera()
+            else:
+                self._recusar_chamada_em_espera()
+            return
         c = self.chamada
         if chave == "atender_global":
             if c is None or c.estado != ch.TOCANDO:
@@ -1447,6 +1744,10 @@ class Janela(wx.Frame):
             painel, choices=[r for _, r in self._tipos_atuais],
             name="Tipo de conversa")
         self.cx_tipo.SetSelection(self._indice_tipo())
+        self.rot_cx_pasta = wx.StaticText(painel, label="Pasta")
+        self.cx_pasta = wx.Choice(painel, name="Pasta")
+        self.rot_cx_pasta.Show(False)
+        self.cx_pasta.Show(False)
         rot_cx_filtro = wx.StaticText(painel, label="Filtro")
         self.cx_filtro = wx.Choice(painel, name="Filtro")
         self._rot_filtros = (rot_cx_conta, rot_cx_tipo, rot_cx_filtro)
@@ -1467,6 +1768,7 @@ class Janela(wx.Frame):
         self.botao_sair.Bind(wx.EVT_BUTTON, seguro(lambda e: self._sair()))
         self.cx_conta.Bind(wx.EVT_CHOICE, seguro(self._ao_filtro_conta))
         self.cx_tipo.Bind(wx.EVT_CHOICE, seguro(self._ao_filtro_tipo))
+        self.cx_pasta.Bind(wx.EVT_CHOICE, seguro(self._ao_filtro_pasta))
         self.cx_filtro.Bind(wx.EVT_CHOICE, seguro(self._ao_filtro_pers))
         rot_conv = wx.StaticText(painel, label="Conversas")
         self.lista_conv = ListaDeTextos(painel, name="Conversas")
@@ -1534,6 +1836,7 @@ class Janela(wx.Frame):
         self._controles_atalho = [
             (rot_cx_conta, "Serviço ou conta", "ir_filtro_conta", ""),
             (rot_cx_tipo, "Tipo de conversa", "ir_filtro_tipo", ""),
+            (self.rot_cx_pasta, "Pasta", "ir_pasta", ""),
             (rot_cx_filtro, "Filtro", "ir_filtro_conta", ""),
             (rot_busca, "Buscar conversa", "buscar_conv", ""),
             (self.botao_busca, "Busca por critérios", "busca_criterios", ""),
@@ -1552,6 +1855,8 @@ class Janela(wx.Frame):
         esq.Add(self.cx_conta, 0, wx.EXPAND | wx.BOTTOM, 6)
         esq.Add(rot_cx_tipo, 0, wx.BOTTOM, 2)
         esq.Add(self.cx_tipo, 0, wx.EXPAND | wx.BOTTOM, 6)
+        esq.Add(self.rot_cx_pasta, 0, wx.BOTTOM, 2)
+        esq.Add(self.cx_pasta, 0, wx.EXPAND | wx.BOTTOM, 6)
         esq.Add(rot_cx_filtro, 0, wx.BOTTOM, 2)
         esq.Add(self.cx_filtro, 0, wx.EXPAND | wx.BOTTOM, 6)
         esq.Add(rot_busca, 0, wx.BOTTOM, 2)
@@ -1563,22 +1868,21 @@ class Janela(wx.Frame):
         dir_ = wx.BoxSizer(wx.VERTICAL)
         dir_.Add(self.rot_msgs, 0, wx.BOTTOM, 4)
         dir_.Add(self.lista_msgs, 3, wx.EXPAND)
-        linha_midia = wx.WrapSizer(wx.HORIZONTAL)
-        for b in self.botoes_midia:
-            linha_midia.Add(b, 0, wx.RIGHT, 6)
-        dir_.Add(linha_midia, 0, wx.TOP, 4)
-        linha_acoes = wx.WrapSizer(wx.HORIZONTAL)
-        for b in self.botoes_acao:
-            linha_acoes.Add(b, 0, wx.RIGHT, 6)
-        dir_.Add(linha_acoes, 0, wx.TOP, 4)
-        linha_links = wx.WrapSizer(wx.HORIZONTAL)
-        for b in self.botoes_link:
-            linha_links.Add(b, 0, wx.RIGHT, 6)
-        dir_.Add(linha_links, 0, wx.TOP, 4)
-        linha_mencoes = wx.WrapSizer(wx.HORIZONTAL)
-        for b in self.botoes_mencao:
-            linha_mencoes.Add(b, 0, wx.RIGHT, 6)
-        dir_.Add(linha_mencoes, 0, wx.TOP, 4)
+        # uma linha so, na ordem de Tab (midia, resposta, links, pessoas), com
+        # a altura de um botao sempre reservada: quando a mensagem seguinte
+        # tem outros botoes (ou nenhum), a lista de mensagens nao muda de
+        # tamanho. Mudar o tamanho da lista em foco fazia o JAWS falar de novo
+        # a janela e a posicao do item (ex.: da mensagem de voz para a
+        # seguinte, sem botoes).
+        self.linha_botoes = wx.WrapSizer(wx.HORIZONTAL)
+        # espacador de altura fixa: mantem a linha com a altura de um botao
+        # (medido com o wx real: a lista fica do mesmo tamanho com 0, 2 ou 6
+        # botoes visiveis; SetMinSize na linha nao segurava)
+        self.linha_botoes.Add(1, self.botoes_midia[0].GetBestSize().height)
+        for b in (self.botoes_midia + self.botoes_acao + self.botoes_link
+                  + self.botoes_mencao):
+            self.linha_botoes.Add(b, 0, wx.RIGHT, 6)
+        dir_.Add(self.linha_botoes, 0, wx.TOP, 4)
         dir_.Add(self.rot_caixa, 0, wx.TOP | wx.BOTTOM, 4)
         dir_.Add(self.caixa, 1, wx.EXPAND)
         linha_envio = wx.WrapSizer(wx.HORIZONTAL)
@@ -1598,6 +1902,7 @@ class Janela(wx.Frame):
         self.lista_msgs.Bind(wx.EVT_CHAR, self._digitou_na_lista)
         self.lista_conv.Bind(wx.EVT_CHAR, self._digitou_na_lista)
         self.lista_msgs.Bind(wx.EVT_LISTBOX, seguro(self._ao_selecionar))
+        self.lista_msgs.Bind(wx.EVT_KILL_FOCUS, seguro(self._ao_sair_da_lista))
         self.caixa.Bind(wx.EVT_TEXT_PASTE, self._ao_colar)
         self.caixa.Bind(wx.EVT_TEXT_ENTER,
                         seguro(lambda e: self._enter_na_caixa()))
@@ -1624,11 +1929,17 @@ class Janela(wx.Frame):
             w.Show(mensagens)
         for w in (self.rot_caixa, self.caixa) + self.botoes_envio:
             w.Show(escrever)
-        # chamadas so com uma pessoa (nao ha chamada em grupo nem em canal):
-        # nesses o botao some, e a ordem de Tab nao para num botao inutil
+        # chamada de voz so com uma pessoa: em grupo e canal o botao vira
+        # "Entrar no chat de voz" (recurso experimental, ligado nas
+        # configuracoes) ou some, para o Tab nao parar num botao inutil
         conv = self.indice.get(self.atual) if self.atual is not None             else None
         if conv is not None and conv.tipo != "privada":
-            self.botao_chamada.Show(False)
+            rotulo = self._rotulo_do_botao_de_grupo(conv)
+            if rotulo:
+                self.botao_chamada.SetLabel(rotulo)
+            self.botao_chamada.Show(bool(mensagens and rotulo))
+        else:
+            self.botao_chamada.SetLabel("Iniciar chamada")
         if not mensagens:
             self._botoes_chave = None
             for b in self._botoes_de_contexto():
@@ -1679,16 +1990,20 @@ class Janela(wx.Frame):
         mencoes = [dict(p) for p in m.extras_de(x)["mencoes"]
                    ][:MAX_BOTOES_LINK] if x and ver("botoes_pessoas") else []
         rotulos_mencao = [dialogos.rotulo_mencao(p) for p in mencoes]
-        chave = (x.id if x else None, tuple(r for r, _ in midia),
+        # o que cada botao faz muda a cada mensagem; os botoes na tela (e o
+        # Layout, que redimensiona a lista) so mudam quando o conjunto
+        # visivel muda. Mexer neles a cada seta fazia o JAWS falar de novo a
+        # janela e a posicao do item.
+        self._acoes_atuais, self._msg_das_acoes = acoes, x
+        self._midia_atual = midia
+        self._links_atuais = links
+        self._mencoes_atuais = mencoes
+        chave = (tuple(r for r, _ in midia),
                  tuple(a.get("rotulo", "") for a in acoes),
                  tuple(links), tuple(rotulos_mencao))
         if chave == self._botoes_chave:
             return
         self._botoes_chave = chave
-        self._acoes_atuais, self._msg_das_acoes = acoes, x
-        self._midia_atual = midia
-        self._links_atuais = links
-        self._mencoes_atuais = mencoes
         perdeu_foco = False
         for i, b in enumerate(self.botoes_midia):
             if i < len(midia):
@@ -1842,6 +2157,10 @@ class Janela(wx.Frame):
                           else "baixando mídia")
         elif n > 1:
             extras.append("baixando %d mídias" % n)
+        if self._tempo_gravacao_titulo is not None:
+            segundos, pausada = self._tempo_gravacao_titulo
+            extras.append("%s %d segundos" % (
+                "pausado" if pausada else "gravando", segundos))
         if conv is None and not extras:
             n = self._conversas_nao_lidas()
             if n:
@@ -1878,11 +2197,58 @@ class Janela(wx.Frame):
         self._apagar_expiradas()
         wx.CallLater(5000, self._conferir_agendadas)
         wx.CallLater(6000, self._conferir_pedidos_cwb)
+        wx.CallLater(30000, self._conferir_pedidos_de_entrada)
         threading.Thread(target=self._conferir_copia_ao_abrir, daemon=True,
                          name="conferir-copia").start()
+        saude_dados.ao_falhar = lambda onde, detalhe: wx.CallAfter(
+            self._alertar_banco, "lendo " + onde, detalhe)
+        threading.Thread(target=self._conferir_dados_ao_abrir, daemon=True,
+                         name="conferir-dados").start()
         if self.cfg.get("verificar_atualizacoes"):
             wx.CallLater(8000, lambda: self._verificar_atualizacoes(False))
         self._agendar_busca_de_versao()
+        uso.registrar_tempo("abertura", time.time() - uso.INICIO)
+        uso.instalar_contador_de_registro()
+        uso_chamadas.instalar()
+        if self.cfg.get("compartilhar_uso"):
+            # soma o que a vez anterior deixou (so existiam na memoria)
+            uso.carregar_pendente()
+        # a pergunta vem logo, antes de a pessoa entrar nas conversas; o
+        # envio (sem tela) espera as contas conectarem
+        wx.CallLater(300, self._perguntar_uso)
+        wx.CallLater(20000, self._enviar_uso)
+
+    def _dados_de_uso(self):
+        leitor = getattr(self.fala, "leitor", "") or ""
+        return uso.montar(self.cfg, len(self.indice), leitor)
+
+    @seguro
+    def _ver_uso(self):
+        dialogos.mostrar_texto(self, "O que o compartilhamento de uso envia",
+                               uso.texto_para_ver(self._dados_de_uso()),
+                               "Informações de uso")
+
+    @seguro
+    def _perguntar_uso(self):
+        """Logo ao abrir (com contas ja cadastradas, para nao atrapalhar o
+        primeiro uso). Volta a cada versao nova (no minimo 7 dias depois)
+        para quem saiu com Esc; quem tocou em Nao compartilhar nao e mais
+        perguntado."""
+        if not self.cfg.contas() or not uso.devo_perguntar(self.cfg):
+            return
+        resposta = dialogos.perguntar_uso(self, TEXTO_PERGUNTA_USO,
+                                          self._ver_uso)
+        uso.registrar_pergunta(self.cfg, resposta)
+        if resposta == "sim":
+            self.fala.falar("Compartilhamento de uso ligado. Para mudar, "
+                            "Configurações, Interface.")
+            self._enviar_uso()
+
+    @seguro
+    def _enviar_uso(self):
+        uso.iniciar_gravacao(self.cfg)    # (so com a caixa marcada)
+        if uso.devido(self.cfg):
+            uso.enviar_em_segundo_plano(self.cfg, self._dados_de_uso())
 
     @seguro
     def _oferecer_primeira_conta(self):
@@ -2127,6 +2493,7 @@ class Janela(wx.Frame):
             return dlg
 
         def gerar(telefone):
+            self._telefone_do_codigo[conta_id] = telefone
             p = self.contas.provedor(conta_id)
             if p is not None:
                 p.pedir_codigo_pareamento(telefone)
@@ -2152,7 +2519,16 @@ class Janela(wx.Frame):
     def _ev_qr(self, e):
         if e.conta_id in self.pareamento_recusado:
             return
-        self._abrir_pareamento(e.conta_id).mostrar_qr(e.codigo)
+        dlg = self._abrir_pareamento(e.conta_id)
+        dlg.mostrar_qr(e.codigo)
+        telefone = self._regerar_codigo.pop(e.conta_id, None)
+        if telefone:
+            # a conexao foi refeita por falta dela: o QR novo mostra que
+            # voltou, e o codigo que a pessoa tinha pedido sai agora
+            p = self.contas.provedor(e.conta_id)
+            if p is not None:
+                dlg.retomar_codigo()
+                p.pedir_codigo_pareamento(telefone)
 
     def _reiniciar_pareamento(self, conta_id):
         """Recomeca a conexao do WhatsApp que esta pareando (fora da janela,
@@ -2169,6 +2545,39 @@ class Janela(wx.Frame):
     def _ev_pareamento_falhou(self, e):
         dlg = self.pareamentos.get(e.conta_id)
         if dlg is None:
+            return
+        if e.metodo == "qr_expirou":
+            # o WhatsApp parou de mandar QR: pede outro, sem contar como
+            # recusa. Com um codigo ja gerado nao mexe (e o que a pessoa
+            # esta digitando no celular).
+            if dlg.codigo_gerado:
+                return
+            dlg.renovacoes = getattr(dlg, "renovacoes", 0) + 1
+            na_tela_do_qr = getattr(dlg, "pagina", "") == "qr"
+            if dlg.renovacoes > 5:
+                if na_tela_do_qr:
+                    dlg.avisar("O QR Code venceu várias vezes. Feche esta "
+                               "janela e tente de novo quando puder "
+                               "escanear.")
+                return
+            if na_tela_do_qr:
+                dlg.avisar("O QR Code venceu. Estou pedindo um novo: aguarde "
+                           "alguns segundos.")
+            self._reiniciar_pareamento(e.conta_id)
+            return
+        if e.metodo == "sem_conexao":
+            # nao e o WhatsApp recusando: a conexao fechou sozinha (o QR so
+            # dura uns 2 min e 40 s). Refaz e gera o codigo na sequencia.
+            dlg.reconexoes = getattr(dlg, "reconexoes", 0) + 1
+            if dlg.reconexoes > 2:
+                dlg.avisar("Não consegui reconectar ao WhatsApp. Confira a "
+                           "internet, feche esta janela e tente de novo.")
+                return
+            self._regerar_codigo[e.conta_id] =                 self._telefone_do_codigo.get(e.conta_id, "")
+            dlg.avisar("A conexão com o WhatsApp tinha fechado, porque o "
+                       "tempo de espera acabou. Estou reconectando e gero o "
+                       "código sozinho: aguarde alguns segundos.")
+            self._reiniciar_pareamento(e.conta_id)
             return
         dlg.falhas += 1
         bipe("erro")
@@ -2249,12 +2658,17 @@ class Janela(wx.Frame):
             ev.PareamentoFalhou: self._ev_pareamento_falhou,
             ev.Presenca: self._ev_presenca,
             ev.ChamadaWhatsApp: self._ev_chamada_whatsapp,
+            ev.ChamadaEmEspera: self._ev_chamada_em_espera,
             ev.SincronizacaoConcluida: self._ev_sincronia,
             ev.ProgressoSincronia: self._ev_progresso_sincronia,
             ev.ProgressoMidia: self._ev_progresso_midia,
             ev.ProgressoEnvio: self._ev_progresso_envio,
             ev.MidiaBaixada: self._ev_midia_baixada,
             ev.EstadoChamada: self._ev_chamada,
+            ev.EstadoChatDeVoz: self._ev_chat_de_voz,
+            ev.ChamadaEmAndamento: self._ev_chamada_em_andamento,
+            ev.ResultadoDeConvites: self._ev_resultado_de_convites,
+            ev.ChatDeVozAtivo: self._ev_chat_de_voz_ativo,
             ev.MensagemAtualizada: self._ev_atualizada,
         }.get(type(e))
         if tratador is not None and self:
@@ -2273,7 +2687,9 @@ class Janela(wx.Frame):
             # nao avisa: o som e a fala so vem se passar do prazo
             self._caiu.add(e.conta_id)
             self._queda_avisada.discard(e.conta_id)
-            numero = self._quedas.get(e.conta_id, 0) + 1
+            uso.contar("quedas", (self.contas.servico(e.conta_id)
+                                  if self.contas else "") or "outro")
+            numero =self._quedas.get(e.conta_id, 0) + 1
             self._quedas[e.conta_id] = numero
             wx.CallLater(SEGUNDOS_PARA_AVISAR_QUEDA * 1000,
                          self._avisar_queda_longa, e.conta_id, numero)
@@ -2483,7 +2899,8 @@ class Janela(wx.Frame):
         prefixo = conv.id + "#"
         return sorted((c for c in self.indice.values()
                        if c.conta_id == conv.conta_id
-                       and c.id.startswith(prefixo)),
+                       and c.id.startswith(prefixo)
+                       and not c.id[len(prefixo):].startswith("c")),
                       key=lambda c: (not c.fixada, -c.data))
 
     def _escolher_topico(self, conv):
@@ -2506,6 +2923,7 @@ class Janela(wx.Frame):
 
     def _ordenar(self):
         self._atualizar_caixa_conta()
+        self._atualizar_caixa_pasta()
         # o grupo com topicos mostra os nao lidas de todos. Uma passada so:
         # procurar os topicos de cada conversa entre todas (_topicos_de) era
         # quadratico e, chamado a cada mensagem, travava a janela com
@@ -2564,10 +2982,14 @@ class Janela(wx.Frame):
             em_uso = self._lista_em_uso()
         _, trecho, autor, estado = self.previas.get(
             c.chave, (0, "", "", ""))
+        voz = ""
+        if c.chave in self.vozes and \
+                self.cfg.get("chat_de_voz_avisar_inicio"):
+            voz = cv.marca_na_lista(self.vozes[c.chave])
         return lista_conv_nucleo.rotulo(
             c, em_uso, trecho,
             self.reacoes_novas.get(c.chave, 0),
-            self.quem_reagiu.get(c.chave, ()), autor, estado)
+            self.quem_reagiu.get(c.chave, ()), autor, estado, voz)
 
     def _atualizar_previa_se_for_a_ultima(self, chave, msg):
         """A mensagem mudou (editada, apagada...): se era a ultima da
@@ -2584,7 +3006,19 @@ class Janela(wx.Frame):
             return False
         antes = self.previas.get(chave)
         if antes is not None and msg.data < antes[0]:
+            log.info("previa mantida: mensagem %s (data %s) mais velha que a "
+                     "atual (data %s)", msg.id, msg.data, antes[0])
             return False
+        if antes is not None and msg.data == antes[0] and \
+                _id_mais_antigo(msg.id, self._previa_ids.get(chave)):
+            log.info("previa mantida: mensagem %s empata a data %s com a "
+                     "atual %s e e mais antiga", msg.id, msg.data,
+                     self._previa_ids.get(chave))
+            # a data vem em segundos inteiros: um robo que responde na hora
+            # empata com a mensagem enviada daqui, e a que chegou depois
+            # (mas e mais antiga) nao pode tomar o lugar da mais nova
+            return False
+        self._previa_ids[chave] = msg.id
         conv = self.indice.get(chave)
         grupo = conv is not None and conv.tipo == "grupo"
         quem = self._quem_enviou(msg) if grupo else ""
@@ -2603,6 +3037,7 @@ class Janela(wx.Frame):
         if not self._previas_lidas:
             return False       # ainda nao leu as do banco: a leitura pega
         antes = self.previas.pop(chave, None)
+        self._previa_ids.pop(chave, None)
         for x in reversed(self.banco.mensagens(chave[0], chave[1], 50)):
             if not self._escondida(x):
                 self._atualizar_previa(chave, x)
@@ -2976,6 +3411,8 @@ class Janela(wx.Frame):
              lambda: self._massa_mensagens("copiar")),
             ("Encaminhar %s..." % n,
              lambda: self._massa_mensagens("encaminhar")),
+            ("Transcrever ou descrever %s" % n,
+             lambda: self._transcrever_marcadas(exigir_foco=False)),
             ("Apagar %s..." % n, lambda: self._massa_mensagens("apagar")),
             ("Desfazer a seleção",
              lambda: self._sair_selecao(self.lista_msgs))]
@@ -3062,22 +3499,31 @@ class Janela(wx.Frame):
 
     def _apagar_varias_conversas(self, convs, quantas):
         """Uma pergunta so para todas; False se a pessoa desistiu."""
+        perguntou, escolha = self._escolher_sobre_favoritas(
+            [c.chave for c in convs], "apagar")
+        if escolha is None:
+            return False
+        if perguntou and escolha:  # manter as favoritas: limpa em vez de apagar
+            self._executar_limpeza_varias(convs, quantas, True)
+            return True
         provs = {c.chave: self.contas.provedor(c.conta_id) for c in convs}
         no_celular = any(
             p and getattr(p, "APAGA_NA_CONTA", False) and
             self.estados.get(c.conta_id) == ev.CONECTADA
             for c, p in ((c, provs[c.chave]) for c in convs))
+        onde = self._onde_tambem(convs)
         texto = ("Apagar %s? As mensagens e as mídias delas serão apagadas "
                  "deste computador. Elas só voltam se chegar uma mensagem "
                  "nova." % quantas)
         if self._sem_pergunta("confirmar_apagar_conversas"):
             no_celular = False
+            para_todos = False
         elif no_celular:
             dlg = wx.MessageDialog(
-                self, texto + " Quer apagar também no celular?",
+                self, texto + " Quer apagar também %s?" % onde,
                 "Apagar conversas",
                 wx.YES_NO | wx.CANCEL | wx.CANCEL_DEFAULT | wx.ICON_QUESTION)
-            dlg.SetYesNoCancelLabels("Apagar aqui e no celular",
+            dlg.SetYesNoCancelLabels("Apagar aqui e %s" % onde,
                                      "Apagar só aqui", "Cancelar")
             try:
                 r = dlg.ShowModal()
@@ -3086,8 +3532,10 @@ class Janela(wx.Frame):
             if r == wx.ID_CANCEL:
                 return False
             no_celular = r == wx.ID_YES
-            if no_celular and not self._lembrar_celular():
+            if no_celular and not self._lembrar_celular(convs=convs):
                 return False
+            para_todos = (self._perguntar_para_todos(convs)
+                         if no_celular else False)
         else:
             r = wx.MessageBox(texto + " A conta não é afetada.",
                               "Apagar conversas",
@@ -3095,6 +3543,7 @@ class Janela(wx.Frame):
                               self)
             if r != wx.YES:
                 return False
+            para_todos = False
         for c in convs:
             prov = provs[c.chave]
             celular = no_celular and prov and getattr(
@@ -3106,7 +3555,8 @@ class Janela(wx.Frame):
             self._remover_conversa_local(c)
             if celular:
                 threading.Thread(
-                    target=self._apagar_no_celular, args=(prov, c, ultima),
+                    target=self._apagar_no_celular,
+                    args=(prov, c, ultima, para_todos),
                     daemon=True, name="apagar-no-celular").start()
         self.fala.falar("%s apagadas. Elas só voltam com uma mensagem nova."
                         % quantas.capitalize(), interromper=True)
@@ -3459,31 +3909,53 @@ class Janela(wx.Frame):
                 self._limpar_conversa(conv)
                 return
             celular = False
+            para_todos = False
             if acao == "sair_apagar":
+                perguntou, escolha = self._escolher_sobre_favoritas(
+                    [conv.chave], "apagar")
+                if escolha is None:
+                    return
+                if perguntou and escolha:   # manter: limpa, so sai do grupo
+                    self._executar_limpeza(conv, True)
+                    self._sair_do_grupo(conv, prov, False, False)
+                    return
+                onde = self._onde_tambem([conv])
                 celular = self._perguntar_celular(
                     conv, "Sair do grupo %s e apagar a conversa daqui. Quer "
-                    "apagar a conversa também no celular?" % conv.nome,
-                    "Sair e apagar", "Sair e apagar aqui e no celular",
+                    "apagar a conversa também %s?" % (conv.nome, onde),
+                    "Sair e apagar", "Sair e apagar aqui e %s" % onde,
                     "Sair e apagar só aqui")
                 if celular is None:
                     return
+                if celular:
+                    para_todos = self._perguntar_para_todos([conv])
             if acao in ("sair", "sair_apagar"):
-                self._sair_do_grupo(conv, prov, acao == "sair_apagar", celular)
+                self._sair_do_grupo(conv, prov, acao == "sair_apagar",
+                                    celular, para_todos)
                 return
+        perguntou, escolha = self._escolher_sobre_favoritas([conv.chave],
+                                                             "apagar")
+        if escolha is None:
+            return
+        if perguntou and escolha:   # manter as favoritas: limpa em vez de apagar
+            self._executar_limpeza(conv, True)
+            return
         no_celular = bool(prov and getattr(prov, "APAGA_NA_CONTA", False) and
                           conv.tipo != "status" and
                           self.estados.get(conv.conta_id) == ev.CONECTADA)
+        onde = self._onde_tambem([conv])
         texto = ("Apagar a conversa com %s? As mensagens e as mídias dela "
                  "serão apagadas deste computador. Ela só volta se chegar "
                  "uma mensagem nova." % conv.nome)
         if self._sem_pergunta("confirmar_apagar_conversas"):
             no_celular = False
+            para_todos = False
         elif no_celular:
             dlg = wx.MessageDialog(
-                self, texto + " Quer apagar também no celular?",
+                self, texto + " Quer apagar também %s?" % onde,
                 "Apagar conversa",
                 wx.YES_NO | wx.CANCEL | wx.CANCEL_DEFAULT | wx.ICON_QUESTION)
-            dlg.SetYesNoCancelLabels("Apagar aqui e no celular",
+            dlg.SetYesNoCancelLabels("Apagar aqui e %s" % onde,
                                      "Apagar só aqui", "Cancelar")
             try:
                 r = dlg.ShowModal()
@@ -3492,7 +3964,7 @@ class Janela(wx.Frame):
             if r == wx.ID_CANCEL:
                 return
             no_celular = r == wx.ID_YES
-            if no_celular and not self._lembrar_celular():
+            if no_celular and not self._lembrar_celular(convs=[conv]):
                 return
             if no_celular and conv.tipo == "grupo":
                 r = wx.MessageBox(
@@ -3501,12 +3973,15 @@ class Janela(wx.Frame):
                     wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING, self)
                 if r != wx.YES:
                     return
+            para_todos = (self._perguntar_para_todos([conv])
+                         if no_celular else False)
         else:
             r = wx.MessageBox(
                 texto + " A conta não é afetada.", "Apagar conversa",
                 wx.YES_NO | wx.NO_DEFAULT | wx.ICON_QUESTION, self)
             if r != wx.YES:
                 return
+            para_todos = False
         ultima = None
         if no_celular:
             guardadas = self.banco.mensagens(conv.conta_id, conv.id, 1)
@@ -3516,7 +3991,8 @@ class Janela(wx.Frame):
             self.fala.falar("Conversa apagada aqui. Apagando no celular...",
                             interromper=True)
             threading.Thread(
-                target=self._apagar_no_celular, args=(prov, conv, ultima),
+                target=self._apagar_no_celular,
+                args=(prov, conv, ultima, para_todos),
                 daemon=True, name="apagar-no-celular").start()
         else:
             self.fala.falar("Conversa apagada. Ela só volta com uma "
@@ -3536,11 +4012,59 @@ class Janela(wx.Frame):
         log.info("confirmação desligada (%s): seguindo sem perguntar", chave)
         return True
 
-    def _lembrar_celular(self, dono=None):
-        """Quem escolheu apagar no celular: com o WhatsApp aberto la, ele
-        apaga junto. False se a pessoa desistiu. `dono`: o dialogo aberto
-        que pergunta (a caixa precisa ser dele, senao abre atras e fica sem
-        foco)."""
+    def _onde_tambem(self, convs):
+        """'no celular' (so contas do WhatsApp), 'na conta do Telegram' (so
+        Telegram) ou 'na conta' (mistura dos dois): o que dizer na pergunta
+        de limpar/apagar tambem no servico. O Telegram guarda tudo no
+        servidor, entao "na conta" vale para todos os aparelhos ligados a
+        ela, nao so "o celular"."""
+        servicos = {c.servico for c in convs}
+        if servicos == {"telegram"}:
+            return "na conta do Telegram"
+        if servicos == {"whatsapp"}:
+            return "no celular"
+        return "na conta"
+
+    def _perguntar_para_todos(self, convs, dono=None):
+        """Depois de escolher apagar/limpar tambem na conta: perguntar se
+        tambem para quem mais esta na conversa (so quando algum dos servicos
+        envolvidos deixa, via APAGA_PARA_TODOS). Nao tem volta, por isso
+        pergunta sempre, mesmo com as confirmacoes desligadas."""
+        if not any(getattr(self.contas.provedor(c.conta_id),
+                           "APAGA_PARA_TODOS", False) for c in convs):
+            return False
+        aviso = ("Quer que também saia do lado de quem mais está na "
+                 "conversa? Não tem volta." if len(convs) == 1 else
+                 "Quer que também saiam do lado de quem mais está nas "
+                 "conversas? Não tem volta.")
+        if any(c.tipo == "grupo" for c in convs):
+            aviso += (" Só funciona nos grupos e canais em que você for "
+                      "administrador; nos outros, sai só da sua conta.")
+        log.info("apagar/limpar: pergunta de 'para todos' aberta")
+        r = wx.MessageBox(aviso, "Apagar também para todos",
+                          wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING,
+                          dono or self)
+        log.info("apagar/limpar: 'para todos' respondido (%s)",
+                 "sim" if r == wx.YES else "não")
+        return r == wx.YES
+
+    def _kw_para_todos(self, prov, para_todos):
+        """kwargs para apagar_conversa/limpar_conversa: so manda para_todos
+        aos servicos que aceitam o parametro (APAGA_PARA_TODOS)."""
+        if getattr(prov, "APAGA_PARA_TODOS", False):
+            return {"para_todos": para_todos}
+        return {}
+
+    def _lembrar_celular(self, dono=None, convs=None):
+        """Quem escolheu apagar tambem na conta: no WhatsApp, so funciona de
+        verdade com o celular aberto na tela; o Telegram guarda tudo no
+        servidor e nao precisa disso. False se a pessoa desistiu. `dono`: o
+        dialogo aberto que pergunta (a caixa precisa ser dele, senao abre
+        atras e fica sem foco). `convs`: as conversas envolvidas, para saber
+        se alguma e do WhatsApp (sem nenhuma, pula o aviso)."""
+        if convs is not None and not any(c.servico == "whatsapp"
+                                         for c in convs):
+            return True
         if self._sem_pergunta("confirmar_aviso_celular"):
             return True
         log.info("apagar: aviso do celular aberto")
@@ -3567,7 +4091,7 @@ class Janela(wx.Frame):
         finally:
             dlg.Destroy()
         if r == wx.ID_CANCEL or (r == wx.ID_YES and
-                                 not self._lembrar_celular()):
+                                 not self._lembrar_celular(convs=[conv])):
             return None
         return r == wx.ID_YES
 
@@ -3575,29 +4099,75 @@ class Janela(wx.Frame):
         guardadas = self.banco.mensagens(conv.conta_id, conv.id, 1)
         return guardadas[-1] if guardadas else None
 
+    def _escolher_sobre_favoritas(self, chaves, verbo):
+        """Com "Manter as mensagens favoritas ao limpar a conversa" ligada,
+        se alguma das conversas (conta_id, id) tiver mensagem favorita,
+        pergunta o que fazer com elas ao limpar/apagar — mesmo com a
+        pergunta normal desligada ("sem pergunta"). Devolve (perguntou,
+        escolha): `escolha` e True (manter), False (apagar tudo) ou None
+        (desistiu); `perguntou` diz se a pergunta chegou a aparecer (sem
+        favoritas na jogada, ou com a opção desligada, nada e perguntado e
+        `escolha` vem o padrão da opção, so para servir de filtro em quem
+        limpa; quem apaga a conversa inteira deve olhar `perguntou` antes de
+        decidir redirecionar para uma limpeza)."""
+        manter_padrao = bool(self.cfg.get("limpar_manter_favoritas"))
+        chaves = list(chaves)
+        if not manter_padrao or \
+                not (self.banco.conversas_com_favoritas() & set(chaves)):
+            return False, manter_padrao
+        texto = ("Alguma das conversas marcadas tem mensagens favoritas."
+                 if len(chaves) > 1 else "Esta conversa tem mensagens "
+                 "favoritas.")
+        dlg = wx.MessageDialog(
+            self, "%s O que fazer com elas ao %s?" % (texto, verbo),
+            "Mensagens favoritas",
+            wx.YES_NO | wx.CANCEL | wx.CANCEL_DEFAULT | wx.ICON_WARNING)
+        dlg.SetYesNoCancelLabels("Manter as favoritas", "Apagar tudo",
+                                 "Cancelar")
+        try:
+            r = dlg.ShowModal()
+        finally:
+            dlg.Destroy()
+        if r == wx.ID_CANCEL:
+            return True, None
+        return True, r == wx.ID_YES
+
     def _limpar_conversa(self, conv):
         """Apaga as mensagens e as mídias da conversa neste computador e, se a
-        pessoa quiser, no celular, mas deixa a conversa na lista (as favoritas
-        tambem saem). O que e limpo nao volta por historico."""
+        pessoa quiser, no celular, mas deixa a conversa na lista. Com
+        mensagem favorita na conversa, pergunta antes se quer manter as
+        favoritas ou apagar tudo. O que e limpo nao volta por historico."""
+        _, manter_favoritas = self._escolher_sobre_favoritas([conv.chave],
+                                                              "limpar")
+        if manter_favoritas is None:
+            return
+        self._executar_limpeza(conv, manter_favoritas)
+
+    def _executar_limpeza(self, conv, manter_favoritas):
+        """A limpeza de verdade, depois de decidido o que fazer com as
+        favoritas (`_escolher_sobre_favoritas`, ou direto pela opção)."""
         sel = limpeza.selecionar(self.banco, limpeza.Filtros(
             o_que=limpeza.MENSAGENS, conta_id=conv.conta_id,
-            conversa_id=conv.id, manter_favoritas=False))
+            conversa_id=conv.id, manter_favoritas=manter_favoritas))
         if not sel.quantidade:
             self.fala.falar("A conversa já está vazia.", interromper=True)
             return
         if self._sem_pergunta("confirmar_limpar_conversa"):
-            # sem pergunta: aqui e no celular, se a conta deixa
+            # sem pergunta: aqui e tambem na conta, se a conta deixa
             celular = self._pode_no_celular(conv.conta_id)
-            if celular and not self._lembrar_celular():
+            if celular and not self._lembrar_celular(convs=[conv]):
                 return
         else:
+            onde = self._onde_tambem([conv])
             celular = self._perguntar_celular(
                 conv, "Limpar a conversa %s? As mensagens e as mídias saem "
-                "deste computador. Quer limpar também no celular?" % conv.nome,
-                "Limpar conversa", "Limpar aqui e no celular",
+                "deste computador. Quer limpar também %s?" % (conv.nome,
+                                                               onde),
+                "Limpar conversa", "Limpar aqui e %s" % onde,
                 "Limpar só aqui")
         if celular is None:
             return
+        para_todos = self._perguntar_para_todos([conv]) if celular else False
         ultima = self._ultima_guardada(conv) if celular else None
         feitos, liberados, falhas = limpeza.apagar(self.banco, sel)
         self._ao_limpar(sel)
@@ -3605,7 +4175,8 @@ class Janela(wx.Frame):
         if celular:
             threading.Thread(
                 target=self._limpar_no_celular,
-                args=(self.contas.provedor(conv.conta_id), conv, ultima),
+                args=(self.contas.provedor(conv.conta_id), conv, ultima,
+                     para_todos),
                 daemon=True, name="limpar-no-celular").start()
         texto = "Conversa limpa: %d mensagens apagadas" % feitos
         if liberados:
@@ -3640,29 +4211,42 @@ class Janela(wx.Frame):
     def _limpar_varias_conversas(self, convs, quantas):
         """Limpa as conversas marcadas com uma pergunta so (ou nenhuma, com a
         confirmacao desligada). As conversas continuam na lista."""
+        _, manter_favoritas = self._escolher_sobre_favoritas(
+            [c.chave for c in convs], "limpar")
+        if manter_favoritas is None:
+            return
+        self._executar_limpeza_varias(convs, quantas, manter_favoritas)
+
+    def _executar_limpeza_varias(self, convs, quantas, manter_favoritas):
+        """A limpeza em lote de verdade, depois de decidido o que fazer com
+        as favoritas."""
         selecoes = []
         for c in convs:
             sel = limpeza.selecionar(self.banco, limpeza.Filtros(
                 o_que=limpeza.MENSAGENS, conta_id=c.conta_id,
-                conversa_id=c.id, manter_favoritas=False))
+                conversa_id=c.id, manter_favoritas=manter_favoritas))
             if sel.quantidade:
                 selecoes.append((c, sel))
         if not selecoes:
             self.fala.falar("As conversas já estão vazias.", interromper=True)
             return
-        no_celular = any(self._pode_no_celular(c.conta_id)
-                         for c, _ in selecoes)
+        convs_sel = [c for c, _ in selecoes]
+        no_celular = any(self._pode_no_celular(c.conta_id) for c in convs_sel)
+        onde = self._onde_tambem(convs_sel)
         texto = ("Limpar %s? As mensagens e as mídias saem deste "
                  "computador e as conversas continuam na lista." % quantas)
+        para_todos = False
         if self._sem_pergunta("confirmar_limpar_conversa"):
-            if no_celular and not self._lembrar_celular():
+            if no_celular and not self._lembrar_celular(convs=convs_sel):
                 return
+            if no_celular:
+                para_todos = self._perguntar_para_todos(convs_sel)
         elif no_celular:
             dlg = wx.MessageDialog(
-                self, texto + " Quer limpar também no celular?",
+                self, texto + " Quer limpar também %s?" % onde,
                 "Limpar conversas",
                 wx.YES_NO | wx.CANCEL | wx.CANCEL_DEFAULT | wx.ICON_QUESTION)
-            dlg.SetYesNoCancelLabels("Limpar aqui e no celular",
+            dlg.SetYesNoCancelLabels("Limpar aqui e %s" % onde,
                                      "Limpar só aqui", "Cancelar")
             try:
                 r = dlg.ShowModal()
@@ -3671,8 +4255,10 @@ class Janela(wx.Frame):
             if r == wx.ID_CANCEL:
                 return
             no_celular = r == wx.ID_YES
-            if no_celular and not self._lembrar_celular():
+            if no_celular and not self._lembrar_celular(convs=convs_sel):
                 return
+            if no_celular:
+                para_todos = self._perguntar_para_todos(convs_sel)
         elif wx.MessageBox(texto, "Limpar conversas",
                            wx.YES_NO | wx.NO_DEFAULT | wx.ICON_QUESTION,
                            self) != wx.YES:
@@ -3688,20 +4274,26 @@ class Janela(wx.Frame):
             if celular:
                 threading.Thread(
                     target=self._limpar_no_celular,
-                    args=(self.contas.provedor(c.conta_id), c, ultima),
+                    args=(self.contas.provedor(c.conta_id), c, ultima,
+                         para_todos),
                     daemon=True, name="limpar-no-celular").start()
         self.fala.falar("%s limpadas: %d mensagens apagadas%s." % (
             self._plural(len(selecoes), "conversa", "conversas"), total,
-            ", também no celular" if no_celular else ""), interromper=True)
+            ", também %s" % onde if no_celular else ""), interromper=True)
 
-    def _limpar_no_celular(self, prov, conv, ultima):
-        ok = prov.limpar_conversa(conv.id, ultima)
+    def _limpar_no_celular(self, prov, conv, ultima, para_todos=False):
+        ok = prov.limpar_conversa(conv.id, ultima,
+                                  **self._kw_para_todos(prov, para_todos))
+        onde = self._onde_tambem([conv])
+        if para_todos:
+            onde += " para quem mais está na conversa"
         wx.CallAfter(lambda: self.fala.falar(
-            "Conversa limpa também no celular." if ok else
-            "Não consegui limpar a conversa no celular. Ela foi limpa só "
-            "aqui."))
+            "Conversa limpa também %s." % onde if ok else
+            "Não consegui limpar a conversa %s. Ela foi limpa só "
+            "aqui." % onde))
 
-    def _sair_do_grupo(self, conv, prov, apagar, celular=False):
+    def _sair_do_grupo(self, conv, prov, apagar, celular=False,
+                       para_todos=False):
         """Tira a conta do grupo, num thread, e so depois (se deu certo e
         `apagar`) tira a conversa da lista."""
         if prov is None or not getattr(prov, "SAI_DE_GRUPO", False) or \
@@ -3718,11 +4310,13 @@ class Janela(wx.Frame):
             except Exception:
                 log.exception("erro ao sair do grupo")
                 ok = False
-            wx.CallAfter(self._saiu_do_grupo, conv, apagar, ok, prov, celular)
+            wx.CallAfter(self._saiu_do_grupo, conv, apagar, ok, prov,
+                         celular, para_todos)
         threading.Thread(target=trabalho, daemon=True,
                          name="sair-do-grupo").start()
 
-    def _saiu_do_grupo(self, conv, apagar, ok, prov=None, celular=False):
+    def _saiu_do_grupo(self, conv, apagar, ok, prov=None, celular=False,
+                       para_todos=False):
         if not ok:
             bipe("erro")
             self.fala.falar("Não consegui sair do grupo %s. Nada foi "
@@ -3736,15 +4330,20 @@ class Janela(wx.Frame):
             interromper=True)
         if apagar and celular:
             threading.Thread(
-                target=self._apagar_no_celular, args=(prov, conv, ultima),
+                target=self._apagar_no_celular,
+                args=(prov, conv, ultima, para_todos),
                 daemon=True, name="apagar-no-celular").start()
 
-    def _apagar_no_celular(self, prov, conv, ultima):
-        ok = prov.apagar_conversa(conv.id, ultima)
+    def _apagar_no_celular(self, prov, conv, ultima, para_todos=False):
+        ok = prov.apagar_conversa(conv.id, ultima,
+                                  **self._kw_para_todos(prov, para_todos))
+        onde = self._onde_tambem([conv])
+        if para_todos:
+            onde += " para quem mais está na conversa"
         wx.CallAfter(lambda: self.fala.falar(
-            "Conversa apagada também no celular." if ok else
-            "Não consegui apagar a conversa no celular. Ela foi apagada só "
-            "aqui.", interromper=True))
+            "Conversa apagada também %s." % onde if ok else
+            "Não consegui apagar a conversa %s. Ela foi apagada só "
+            "aqui." % onde, interromper=True))
 
     def _favoritar_mensagem(self, x=None):
         """Marca a mensagem como favorita, ou tira a marca. Favoritas nao
@@ -3870,6 +4469,15 @@ class Janela(wx.Frame):
             escolhidos = dlg.escolhidos()
         finally:
             dlg.Destroy()
+        plano = ritmo.avaliar(len(itens), [
+            (self.contas.servico(d[0]), enc.eh_status((d[0], d[1])))
+            for d in escolhidos])
+        if plano.confirmar:
+            r = wx.MessageBox(plano.confirmar, "Encaminhar",
+                              wx.YES_NO | wx.NO_DEFAULT | wx.ICON_QUESTION,
+                              self)
+            if r != wx.YES:
+                return
         status = [d for d in escolhidos if enc.eh_status(d)]
         if status:
             # publicar e visivel a quem ve os meus status: confirmar antes
@@ -3886,55 +4494,154 @@ class Janela(wx.Frame):
                 escolhidos = [d for d in escolhidos if not enc.eh_status(d)]
                 if not escolhidos:
                     return
-        enviadas = falhas = 0
+        tarefas = []        # (servico, funcao que envia) na ordem de envio
         for conta_id, conversa_id, nome, tipo in escolhidos:
             prov = self.contas.provedor(conta_id)
+            servico = self.contas.servico(conta_id)
             if prov is None:
-                falhas += len(itens)
+                tarefas.append((servico, lambda n=len(itens): ("falha", n)))
                 continue
             if enc.eh_status((conta_id, conversa_id)):
-                e, f, p = self._encaminhar_para_status(
-                    prov, self.contas.servico(conta_id), itens)
-                enviadas, falhas = enviadas + e, falhas + f
-                pulados.extend(p)
+                for item in itens:
+                    tarefas.append((servico, lambda prov=prov, servico=servico,
+                                    item=item: self._status_de_um_item(
+                                        prov, servico, item)))
                 continue
             if (conta_id, conversa_id) not in self.indice:
                 conv = m.Conversa(conta_id, conversa_id, nome,
-                                  self.contas.servico(conta_id),
+                                  servico,
                                   "grupo" if tipo == "grupo" else "privada",
                                   data=time.time())
                 self.indice[(conta_id, conversa_id)] = conv
                 self._ordenar()
                 self._preencher_conversas()
             for item in itens:
+                tarefas.append((servico, lambda prov=prov, cid=conversa_id,
+                                item=item: self._enviar_um_item(
+                                    prov, cid, item)))
+        self._executar_encaminhamento(tarefas, len(escolhidos), pulados)
+
+    def _enviar_um_item(self, prov, conversa_id, item):
+        rotulo = bool(self.cfg.get("rotulo_encaminhada"))
+        try:
+            conta = getattr(getattr(prov, "conta", None), "id", None)
+            if rotulo and item.origem and conta == item.origem[0] and \
+                    getattr(prov, "PODE_ENCAMINHAR_ORIGINAL", False) and \
+                    "#" not in conversa_id and "#" not in item.origem[1]:
+                # mesma conta do Telegram: encaminha de verdade
+                prov.encaminhar_original(conversa_id, item.origem[1],
+                                         item.origem[2])
+            elif item.tipo == "texto":
+                prov.enviar_texto(conversa_id, item.texto,
+                                  encaminhada=rotulo)
+            else:
                 try:
-                    if item.tipo == "texto":
-                        prov.enviar_texto(conversa_id, item.texto)
-                    else:
-                        try:
-                            anexo = envio.preparar(
-                                item.caminho, voz=item.tipo_midia == m.VOZ)
-                        except envio.ErroEnvio:
-                            if item.tipo_midia != m.VOZ:
-                                raise
-                            # voz que nao e Ogg/Opus: segue como arquivo
-                            anexo = envio.preparar(item.caminho)
-                        prov.enviar_arquivo(conversa_id, anexo, item.texto)
-                    enviadas += 1
-                except Exception as e:
-                    log.warning("encaminhar falhou: %r", e)
-                    falhas += 1
-        texto = "%s para %s." % (
-            "Encaminhando %d envios" % enviadas if enviadas != 1 else
-            "Encaminhando 1 envio",
-            "1 conversa" if len(escolhidos) == 1 else
-            "%d conversas" % len(escolhidos))
-        if falhas:
-            texto += " %d não puderam ser enviados." % falhas
+                    anexo = envio.preparar(
+                        item.caminho, voz=item.tipo_midia == m.VOZ,
+                        nome=item.nome_arquivo)
+                except envio.ErroEnvio:
+                    if item.tipo_midia != m.VOZ:
+                        raise
+                    # voz que nao e Ogg/Opus: segue como arquivo
+                    anexo = envio.preparar(item.caminho,
+                                           nome=item.nome_arquivo)
+                prov.enviar_arquivo(conversa_id, anexo, item.texto,
+                                    encaminhada=rotulo)
+            return "ok", None
+        except Exception as e:
+            log.warning("encaminhar falhou: %r", e)
+            return "falha", None
+
+    def _status_de_um_item(self, prov, servico, item):
+        ok, falhas, pulados = self._encaminhar_para_status(prov, servico,
+                                                           [item])
         if pulados:
+            return "pulado", pulados[0]
+        return ("ok", None) if ok else ("falha", None)
+
+    def _executar_encaminhamento(self, tarefas, n_conversas, pulados):
+        """Poe os envios na fila e os solta um a um, com pausa entre eles
+        (ritmo_de_envio): os primeiros saem logo e o resto aos poucos, para o
+        WhatsApp nao restringir a conta. A janela segue livre. Outro
+        encaminhamento durante este entra no fim da mesma fila. A fila fica
+        so na memoria: sair do programa a descarta (antes, ele pergunta)."""
+        if not tarefas:
+            return
+        self._fila_enc.extend(tarefas)
+        if self._encaminhando:
+            self._enc["conversas"] += n_conversas
+            self._enc["pulados"].extend(pulados)
+            self.fala.falar("%d envios acrescentados à fila. Faltam %d." % (
+                len(tarefas), len(self._fila_enc)), interromper=True)
+            return
+        self._encaminhando = True
+        self._enc = {"ok": 0, "falha": 0, "wa": 0, "conversas": n_conversas,
+                     "pulados": list(pulados), "devagar": False}
+        wa = sum(1 for s, _ in tarefas if s == ritmo.WHATSAPP)
+        if wa > ritmo.WA_RAPIDOS:
+            self.fala.falar(
+                "Encaminhando %d envios: %d saem logo e os outros ficam numa "
+                "fila, saindo devagar, em cerca de %s. Pode continuar usando "
+                "o TeleZapp PRO." % (len(tarefas), ritmo.WA_RAPIDOS,
+                                 ritmo.duracao_estimada(wa)),
+                interromper=True)
+        self._passo_do_encaminhamento()
+
+    def _terminar_encaminhamento(self):
+        e = self._enc
+        self._encaminhando = False
+        texto = "%s para %s." % (
+            "Encaminhando %d envios" % e["ok"] if e["ok"] != 1 else
+            "Encaminhando 1 envio",
+            "1 conversa" if e["conversas"] == 1 else
+            "%d conversas" % e["conversas"])
+        if e["devagar"]:
+            texto = "Encaminhamento concluído: %d envios." % e["ok"]
+        if e["falha"]:
+            texto += " %d não puderam ser enviados." % e["falha"]
+        if e["pulados"]:
             texto += " Não foram encaminhadas: %s." % "; ".join(sorted(
-                set(pulados)))
+                set(e["pulados"])))
         self.fala.falar(texto, interromper=True)
+
+    def _passo_do_encaminhamento(self):
+        """Solta o proximo da fila; se ha pausa, agenda o seguinte."""
+        e = self._enc
+        while True:
+            if not self._fila_enc:
+                self._terminar_encaminhamento()
+                return
+            servico, tarefa = self._fila_enc.pop(0)
+            resultado, extra = tarefa()
+            if resultado == "pulado":
+                e["pulados"].append(extra)
+            elif resultado == "falha" and extra:
+                e["falha"] += extra              # conta sem provedor: todos
+            else:
+                e[resultado] += 1
+            if servico == ritmo.WHATSAPP and resultado == "ok":
+                e["wa"] += 1
+                if e["wa"] == ritmo.WA_RAPIDOS and self._fila_enc:
+                    self.fala.falar(
+                        "Os primeiros %d saíram. Faltam %d, que saem "
+                        "devagar." % (ritmo.WA_RAPIDOS, len(self._fila_enc)),
+                        interromper=True)
+                elif e["wa"] > ritmo.WA_RAPIDOS and e["wa"] % 50 == 0 \
+                        and self._fila_enc:
+                    self.fala.falar("Faltam %d envios." % len(self._fila_enc))
+            if not self._fila_enc:
+                self._terminar_encaminhamento()
+                return
+            espera = ritmo.pausa(servico, e["wa"])
+            if espera < 0.05:
+                continue
+            e["devagar"] = True
+            try:
+                wx.CallLater(int(espera * 1000),
+                             self._passo_do_encaminhamento)
+            except Exception:
+                self._encaminhando = False
+            return
 
     def _encaminhar_para_status(self, prov, servico, itens):
         """Publica cada item como status ou historia. -> (publicados, falhas,
@@ -4106,7 +4813,8 @@ class Janela(wx.Frame):
         prévia e sem não lidas."""
         sel = limpeza.selecionar(self.banco, limpeza.Filtros(
             o_que=limpeza.MENSAGENS, conta_id=e.conta_id,
-            conversa_id=e.conversa_id, manter_favoritas=False))
+            conversa_id=e.conversa_id,
+            manter_favoritas=bool(self.cfg.get("limpar_manter_favoritas"))))
         if e.data:
             sel.itens = [x for x in sel.itens if x[5] <= e.data + 5]
         conv = self.indice.get((e.conta_id, e.conversa_id))
@@ -4179,6 +4887,88 @@ class Janela(wx.Frame):
         self.cx_conta.Set([r for _, r in opcoes])
         self.cx_conta.SetSelection(valores.index(self.filtro_conta))
 
+    # ------------------------------------------- pastas e listas
+    def _atualizar_caixa_pasta(self):
+        """A terceira caixa: so aparece quando o filtro de contas aponta para
+        uma conta so (conta escolhida, ou servico com uma unica conta) e ela
+        tem pastas (Telegram) ou listas (WhatsApp)."""
+        cid, pastas, servico = None, [], ""
+        motivo = ("Os filtros personalizados estão ativados; a caixa de "
+                  "pastas e listas não está na tela.")
+        if self.contas is not None:
+            ligado = bool(self.cfg.get("listas_do_whatsapp"))
+            for d in self.cfg.contas():
+                outro = self.contas.provedor(d["id"]) \
+                    if d["servico"] == "whatsapp" else None
+                if outro is not None and hasattr(outro, "ativar_listas"):
+                    outro.ativar_listas(ligado)
+        if not self._filtros_em_uso() and self.contas is not None:
+            contas = [(d["id"], d["servico"]) for d in self.cfg.contas()]
+            cid = pastas_nucleo.conta_unica(self.filtro_conta, contas)
+            prov = self.contas.provedor(cid) if cid else None
+            servico = dict(contas).get(cid, "")
+            if cid is None:
+                motivo = ("A caixa de pastas e listas só aparece com uma "
+                          "conta escolhida, ou um serviço que tenha uma só "
+                          "conta. Escolha uma na caixa de serviço ou conta.")
+            elif servico == "whatsapp" and                     not self.cfg.get("listas_do_whatsapp"):
+                motivo = ("As listas do WhatsApp estão desligadas. Ligue em "
+                          "Configurações, Interface.")
+            else:
+                motivo = ("Esta conta do %s não tem %s." % (
+                    "WhatsApp" if servico == "whatsapp" else "Telegram",
+                    "listas" if servico == "whatsapp" else "pastas"))
+            if prov is not None:
+                pastas = prov.pastas() if hasattr(prov, "pastas") else []
+        self._motivo_sem_pasta = motivo
+        if not pastas:
+            cid = None
+        self._conta_pasta = cid
+        self._pastas_ids = {i: c for i, _n, c in pastas}
+        opcoes = [(pastas_nucleo.TODAS, pastas_nucleo.ROTULO_TODAS.get(
+            servico, "Todas"))] + [(i, n) for i, n, _c in pastas]             if pastas else []
+        valores = [v for v, _ in opcoes]
+        salvo = (self.cfg.get("filtro_pasta") or {}).get(cid, "")             if cid else ""
+        self.filtro_pasta = salvo if salvo in valores else ""
+        rotulo = pastas_nucleo.ROTULOS.get(servico, "Pasta")
+        if opcoes != self._opcoes_pasta:
+            self._opcoes_pasta = opcoes
+            self.cx_pasta.Set([r for _, r in opcoes])
+        if opcoes:
+            self.cx_pasta.SetSelection(valores.index(self.filtro_pasta))
+        if self.rot_cx_pasta.GetLabel() != rotulo:
+            self.rot_cx_pasta.SetLabel(rotulo)
+            self.cx_pasta.SetName(rotulo)
+        if self.cx_pasta.IsShown() != bool(opcoes):
+            self.rot_cx_pasta.Show(bool(opcoes))
+            self.cx_pasta.Show(bool(opcoes))
+            self.painel.Layout()
+
+    @seguro
+    def _ir_pasta(self):
+        """Alt+6: leva o foco a caixa de pastas (Telegram) ou listas
+        (WhatsApp); sem a caixa na tela, diz por que."""
+        self._atualizar_caixa_pasta()
+        if self.cx_pasta.IsShown():
+            self._ir_para(self.cx_pasta, "")
+        else:
+            bipe("erro")
+            self.fala.falar(self._motivo_sem_pasta, interromper=True)
+
+    def _ao_filtro_pasta(self, evento=None):
+        i = self.cx_pasta.GetSelection()
+        if 0 <= i < len(self._opcoes_pasta) and self._conta_pasta:
+            self._limpar_busca()
+            self.filtro_pasta = self._opcoes_pasta[i][0]
+            salvas = dict(self.cfg.get("filtro_pasta") or {})
+            salvas[self._conta_pasta] = self.filtro_pasta
+            self.cfg.set("filtro_pasta", salvas)
+            self._aplicar_filtros(falar=False)
+            if self.cfg.get("falar_quantas_no_filtro"):
+                self.fala.falar("%s, %s" % (
+                    self._opcoes_pasta[i][1], self._resumo_filtro()),
+                    interromper=True)
+
     # ------------------------------------------- filtros personalizados
     def _filtros_em_uso(self):
         """Caixa de ativar marcada e pelo menos um filtro criado."""
@@ -4199,8 +4989,13 @@ class Janela(wx.Frame):
         if self._filtro_pers_vale():
             return filtros_nucleo.passa(c, self._filtro_pers_atual(),
                                         self.busca, favoritas)
-        return m.passa_filtro(c, self.filtro_tipo, self.filtro_conta,
-                              self.busca, favoritas)
+        if not m.passa_filtro(c, self.filtro_tipo, self.filtro_conta,
+                              self.busca, favoritas):
+            return False
+        if self.filtro_pasta and c.conta_id == self._conta_pasta:
+            return pastas_nucleo.passa(c.id, self.filtro_pasta,
+                                       self._pastas_ids)
+        return True
 
     def _precisa_das_favoritas(self):
         if self._filtro_pers_vale():
@@ -4228,6 +5023,7 @@ class Janela(wx.Frame):
         for parte in (rot_filtro, self.cx_filtro):
             parte.Show(em_uso and len(lista) > 1)
         self.painel.Layout()
+        self._atualizar_caixa_pasta()
 
     def _ao_filtro_pers(self, evento=None):
         i = self.cx_filtro.GetSelection()
@@ -4617,6 +5413,8 @@ class Janela(wx.Frame):
                                 msg.id) == "mensagem" or \
                 msg.data <= (self.banco.apagada_ate(
                     msg.conta_id, msg.conversa_id) or -1):
+            log.info("mensagem nova %s ignorada: ja limpa ou apagada",
+                     msg.id)
             return
         chave = (msg.conta_id, msg.conversa_id)
         conv = e.conversa or self.indice.get(chave)
@@ -4635,7 +5433,10 @@ class Janela(wx.Frame):
             conv.nao_lidas -= 1
             self.banco.salvar_conversas([conv])
         if not calada:
-            self._atualizar_previa(chave, msg)
+            mudou = self._atualizar_previa(chave, msg)
+            log.info("previa da lista: mensagem %s, data %s, trocou=%s, "
+                     "previas lidas=%s", msg.id, msg.data, mudou,
+                     self._previas_lidas)
         self._refazer_lista_logo()
         if e.enviada_daqui:
             self._fim_do_envio(chave)
@@ -4654,6 +5455,10 @@ class Janela(wx.Frame):
                     p.marcar_como_lida(msg.conversa_id)
             elif not msg.minha:
                 self._leitura_pendente.add(chave)
+        if calada and msg.tipo != m.AVISO_MEMBROS and not msg.minha and \
+                self.cfg.get("apagar_dos_silenciados"):
+            self._apagar_silenciadas([msg])        # em silencio, aqui e no celular
+            return
         if msg.minha or e.silenciosa or calada or msg.tipo == m.AVISO_MEMBROS:
             return  # minha, da sincronia inicial ou silenciada: sem aviso
         self._ia_automatica(msg)
@@ -4686,19 +5491,24 @@ class Janela(wx.Frame):
         self.SetStatusText(aviso[:150])
 
     def _avisos_calados(self):
-        """Gravando voz com a opcao ligada: os avisos de mensagens, reacoes
-        e votos nao tocam nem falam (e nao sao repostos depois), para nao
-        entrar na gravacao. Chamada e retorno da propria gravacao seguem."""
-        return bool(self.cfg.get("calar_avisos_ao_gravar")) and             gravando_agora()
+        """Gravando voz, ou em chamada, com a opcao ligada: os avisos de
+        mensagens, reacoes e votos nao tocam nem falam (e nao sao repostos
+        depois), para nao entrar na gravacao nem no som compartilhado da
+        chamada. Chamada e retorno da propria gravacao seguem."""
+        if bool(self.cfg.get("calar_avisos_ao_gravar")) and                 gravando_agora():
+            return True
+        c = self.chamada
+        return bool(self.cfg.get("calar_avisos_em_chamada") and c is not None
+                    and c.estado in (ch.CONECTANDO, ch.EM_CHAMADA))
 
     def _servico_da_conta(self, conta_id):
         """whatsapp ou telegram (para o som de cada servico); "" se nao sei."""
         return (self.contas.servico(conta_id) or "") if self.contas else ""
 
     def _texto_do_aviso(self, msg, conv, aberta):
-        """O aviso de mensagem nova, com o que a pessoa escolheu dizer e na
-        ordem dela (Configuracoes, Interface, Aviso falado de mensagem
-        nova)."""
+        """O aviso de mensagem nova, com o modelo do tipo da conversa
+        (privada, grupo ou canal) escolhido em Configuracoes, Interface,
+        Aviso falado de mensagem nova."""
         from telezapp.nucleo import aviso_de_nova as an
         quem = self._quem_enviou(msg)
         partes = {"inicio": "Nova mensagem", "conversa": conv.nome,
@@ -4708,7 +5518,8 @@ class Janela(wx.Frame):
         for chave in ("autor", "hora", "conteudo"):
             partes[chave] = m.formatar(msg, m.ESTILO_AUTOR_PRIMEIRO,
                                        quem=quem, itens=[chave])
-        return an.montar(self.cfg.get("aviso_nova"), partes, aberta)
+        return an.montar(self.cfg.get("aviso_nova"), partes, aberta,
+                         tipo=getattr(conv, "tipo", an.TIPO_PADRAO))
 
     def _nome_da_conta_por_id(self, conta_id):
         for d in self.cfg.contas():
@@ -4961,6 +5772,12 @@ class Janela(wx.Frame):
     def _ligar_para(self, conv, video=False):
         """Liga para a conversa com uma pessoa, se a conta puder."""
         if conv.tipo != "privada":
+            if self._chat_de_voz_disponivel(conv):
+                self._entrar_chat_de_voz(conv)
+                return
+            if self._chamada_em_grupo_disponivel(conv):
+                self._ligar_para_grupo(conv, video)
+                return
             bipe("erro")
             self.fala.falar("Só dá para ligar para uma conversa com uma "
                             "pessoa, não para grupos nem canais.",
@@ -5028,7 +5845,90 @@ class Janela(wx.Frame):
         self.avisos_de_chamada.pop(chave, None)
         dlg.Destroy()
 
+    # ---------------------------------------- segunda chamada (experimental)
+    def _ev_chamada_em_espera(self, e):
+        """Uma segunda chamada chegou com outra em andamento: avisa e deixa
+        escolher entre Recusar e Encerrar e aceitar. Janela sem bloqueio."""
+        atual = self.espera_de_chamada
+        if e.fase == "tocando":
+            if atual is not None:
+                return
+            texto = ch.texto_da_espera(e.nome, e.video)
+            bipe("toque", servico=self._servico_da_conta(e.conta_id))
+            self.fala.falar(texto, interromper=True)
+            dlg = dialogos.DialogoChamadaEmEspera(
+                self, texto, self._aceitar_chamada_em_espera,
+                self._recusar_chamada_em_espera)
+            self.espera_de_chamada = {
+                "conta_id": e.conta_id, "conversa_id": e.conversa_id,
+                "nome": e.nome, "video": e.video, "dlg": dlg}
+            dlg.Bind(wx.EVT_CLOSE, lambda ev_, d=dlg:
+                     self._fechou_chamada_em_espera(d))
+            dlg.Show()
+            dlg.Raise()
+            self.RequestUserAttention()
+            return
+        if atual is None or (atual["conta_id"], atual["conversa_id"]) != \
+                (e.conta_id, e.conversa_id):
+            return
+        texto = ch.texto_do_fim_da_espera(e.nome, e.video, e.fase)
+        bipe("desligada", servico=self._servico_da_conta(e.conta_id))
+        self.fala.falar(texto, interromper=True)
+        atual["dlg"].atualizar(texto, acabou=True)
+        self.espera_de_chamada = None
+
+    def _fechou_chamada_em_espera(self, dlg):
+        """Fechar a janela nao decide nada: a chamada segue em espera e os
+        atalhos de atender e de recusar ainda valem. Se ja acabou, so
+        destroi."""
+        espera = self.espera_de_chamada
+        if espera is not None and espera["dlg"] is dlg:
+            self.fala.falar("A segunda chamada continua tocando. Atender "
+                            "troca de chamada; recusar a recusa.",
+                            interromper=True)
+            dlg.Hide()
+            return
+        dlg.Destroy()
+
+    def _limpar_chamada_em_espera(self):
+        """A segunda chamada virou uma chamada comum: some a janela."""
+        espera, self.espera_de_chamada = self.espera_de_chamada, None
+        if espera is not None:
+            espera["dlg"].Destroy()
+
+    @seguro
+    def _aceitar_chamada_em_espera(self):
+        espera = self.espera_de_chamada
+        p = self._provedor_de_chamada(espera["conta_id"]) if espera else None
+        if p is None:
+            return
+        mic, saida = self._dispositivos_da_chamada()
+        camera = None
+        if espera["video"] and getattr(p, "suporta_video", False):
+            self._registrar_destino_de_video(p)
+            if self.cfg.get("video_camera_ao_atender"):
+                camera = self.cfg.get("chamada_camera") or ""
+        self._limpar_chamada_em_espera()
+        self.fala.falar("Encerrando a chamada atual para atender %s." %
+                        (espera["nome"] or "a nova chamada"),
+                        interromper=True)
+        p.aceitar_chamada_em_espera(espera["conversa_id"], mic, saida,
+                                    camera)
+
+    @seguro
+    def _recusar_chamada_em_espera(self):
+        espera = self.espera_de_chamada
+        p = self._provedor_de_chamada(espera["conta_id"]) if espera else None
+        if p is None:
+            return
+        p.recusar_chamada_em_espera(espera["conversa_id"])
+
     def _ev_chamada(self, e):
+        espera = self.espera_de_chamada
+        if espera is not None and e.estado != ch.ENCERRADA and \
+                (e.conta_id, e.conversa_id) == (espera["conta_id"],
+                                                espera["conversa_id"]):
+            self._limpar_chamada_em_espera()
         c = self.chamada
         mesma = c is not None and c.ativa and \
             (c.conta_id, c.conversa_id) == (e.conta_id, e.conversa_id)
@@ -5042,7 +5942,9 @@ class Janela(wx.Frame):
                 video=e.video, camera=e.camera,
                 video_remoto=e.video_remoto, suporta_video=e.suporta_video,
                 tela=e.tela, som_pc=e.som_pc, suporta_tela=e.suporta_tela,
-                suporta_som_pc=e.suporta_som_pc)
+                suporta_som_pc=e.suporta_som_pc, grupo=e.grupo,
+                participantes=list(e.participantes),
+                suporta_adicionar=e.suporta_adicionar)
             mudou = True
         else:
             if e.nome and not c.nome:
@@ -5054,6 +5956,17 @@ class Janela(wx.Frame):
                                           e.suporta_video)
             mudou_pc = c.aplicar_compartilhamento(
                 e.tela, e.som_pc, e.suporta_tela, e.suporta_som_pc)
+            antes_gente = list(c.participantes)
+            c.grupo, c.suporta_adicionar = e.grupo, e.suporta_adicionar
+            c.participantes = list(e.participantes)
+            if c.participantes != antes_gente and not mudou:
+                fala = ch.fala_da_lista(antes_gente, c.participantes)
+                if fala and ch.conectados(c) <= ch.AVISOS_ATE and \
+                        not (mudou_video or mudou_pc):
+                    self.fala.falar(fala)
+                if not (mudou_video or mudou_pc):
+                    self._atualizar_dialogo_chamada(c)
+                    return
             if (mudou_video or mudou_pc) and not mudou:
                 # so o video ou o compartilhamento mudou: diz o que foi, sem
                 # repetir o estado
@@ -5071,19 +5984,31 @@ class Janela(wx.Frame):
         if not mudou:
             return
         log.info("chamada: %s %s", c.estado, c.motivo)
+        if c.estado == ch.TOCANDO:
+            self._vigiar_toque(c)
         # com a janela em segundo plano o Windows poderia atrasar o som
         prioridade.chamada_em_curso(c.ativa)
         a = ch.apresentar(c)
         self.SetStatusText(a.situacao)
         if c.estado == ch.CONECTANDO:
             self._anunciar_conexao(c, a.fala)
+        elif c.estado == ch.TOCANDO and self._toque_sem_janela(c):
+            # sem janela, "Enter atende" nao vale: diz o atalho
+            canon = self.atalhos.efetivo("atender_global")
+            rec = self.atalhos.efetivo("recusar_global")
+            fala = "%s Para atender, %s." % (
+                a.situacao, nucleo_atalhos.texto_falado(canon))
+            if rec:
+                fala += " Para recusar, %s." % nucleo_atalhos.texto_falado(rec)
+            self.fala.falar(fala, interromper=True)
         else:
             self.fala.falar(a.fala, interromper=True)
         toque = a.som in ("toque", "chamando")
         if a.som:
-            bipe(a.som, servico=self._servico_da_conta(c.conta_id))
+            servico = self._servico_da_conta(c.conta_id)
+            bipe(a.som, servico=servico)
             if toque:
-                self._repetir_toque(c, c.estado, a.som)
+                self._repetir_toque(c, c.estado, a.som, servico)
         self._atualizar_dialogo_chamada(c)
         if c.estado == ch.ENCERRADA:
             self.chamada = None
@@ -5111,20 +6036,34 @@ class Janela(wx.Frame):
         wx.CallLater(ch.ATRASO_DA_FALA_AO_ATENDER_MS
                      + ch.INTERVALO_DO_LEMBRETE_MS, lambda: lembrar(1))
 
-    def _repetir_toque(self, c, estado, som):
-        """Repete o som enquanto a chamada continua no mesmo estado."""
+    def _repetir_toque(self, c, estado, som, servico=""):
+        """Repete o toque enquanto a chamada continua no mesmo estado, so
+        depois de o som terminar (um arquivo escolhido pode ser longo). Uma so
+        cadeia por chamada: atualizar a janela nao acrescenta outra repeticao."""
+        anterior = getattr(self, "_timer_toque", None)
+        if anterior is not None:
+            anterior.Cancel()
+        self._timer_toque = None
+
         def de_novo():
+            self._timer_toque = None
             if self.chamada is c and c.estado == estado:
-                bipe(som, servico=self._servico_da_conta(c.conta_id))
-                self._repetir_toque(c, estado, som)
-        wx.CallLater(intervalo_do_tom_de_chamada() if som == "chamando"
-                     else INTERVALO_TOQUE_MS, de_novo)
+                bipe(som, servico=servico)
+                self._repetir_toque(c, estado, som, servico)
+
+        intervalo = (intervalo_do_tom_de_chamada() if som == "chamando"
+                     else INTERVALO_TOQUE_MS)
+        ms = max(intervalo, int(1000 * duracao_do_som(som, servico)
+                                + PAUSA_ENTRE_TOQUES_MS))
+        self._timer_toque = wx.CallLater(ms, de_novo)
 
     def _atualizar_dialogo_chamada(self, c):
         if self.dlg_chamada is not None and self.dlg_chamada.chamada is c:
             self.dlg_chamada.mostrar()
             if not c.ativa:
                 self._reexibir(self.dlg_chamada)   # acabou: volta para fechar
+            return
+        if self._toque_sem_janela(c):
             return
         p = self._provedor_de_chamada(c.conta_id)
         mics, saidas = p.dispositivos_de_audio() if p is not None \
@@ -5151,6 +6090,7 @@ class Janela(wx.Frame):
             "silenciar": self._silenciar_chamada,
             "tempo": self._falar_tempo_da_chamada,
             "trocar": self._trocar_dispositivos,
+            "adicionar": self._adicionar_participantes,
         }
         self.dlg_chamada = DialogoChamada(
             self, c, acoes, lambda t: self.fala.falar(t, interromper=True),
@@ -5163,12 +6103,823 @@ class Janela(wx.Frame):
             saidas_pc=p.saidas_do_computador() if com_som_pc else (),
             saida_pc=self.cfg.get("chamada_saida_pc") or "",
             tela_com_som=bool(self.cfg.get("chamada_tela_com_som")))
+        self.dlg_chamada.ao_interagir = self._chamada_interagiu
         self.dlg_chamada.Show()
         if hasattr(self.dlg_chamada, "Raise"):
             self.dlg_chamada.Raise()
 
+    def _toque_sem_janela(self, c):
+        """Chamada recebida que ainda nao foi atendida, com a opcao de abrir a
+        janela desmarcada e um atalho de atender escolhido: a janela fica
+        fechada para o foco nao sair de onde a pessoa digita e a barra de
+        espaco nao atender sem querer. Sem o atalho, a janela abre (e o unico
+        jeito de atender)."""
+        if self.cfg.get("chamada_janela_ao_tocar") or not c.entrante:
+            return False
+        if c.estado not in (ch.TOCANDO, ch.ENCERRADA):
+            return False
+        return bool(self.atalhos.efetivo("atender_global"))
+
     def _chamada_fechada(self):
         self.dlg_chamada = None
+
+    # ---- toque que nao acaba (atendida ou ignorada no celular)
+    def _chamada_interagiu(self):
+        self._toque_ultima_interacao = time.monotonic()
+
+    def _vigiar_toque(self, c):
+        """Chamada recebida tocando: a cada 5 s confere se passaram 90 s sem
+        ninguem mexer na janela. Se sim, recusa; se o provedor nao avisar o
+        fim, fecha a chamada aqui mesmo, para o WhatsApp voltar a receber."""
+        self._toque_ultima_interacao = time.monotonic()
+
+        def conferir():
+            if self.chamada is not c or c.estado != ch.TOCANDO:
+                return
+            parado = time.monotonic() - self._toque_ultima_interacao
+            if not ch.deve_recusar_por_inatividade(
+                    c.estado, c.entrante, parado):
+                wx.CallLater(5000, conferir)
+                return
+            log.info("chamada tocando ha %d s sem interacao: recusando",
+                     int(parado))
+            try:
+                p = self._provedor_de_chamada(c.conta_id)
+                if p is not None:
+                    p.encerrar_chamada(c.conversa_id)
+            except Exception:
+                log.exception("recusa por inatividade falhou")
+            wx.CallLater(ch.ESPERA_DO_FIM_FORCADO_MS, forcar)
+
+        def forcar():
+            if self.chamada is not c or c.estado == ch.ENCERRADA:
+                return
+            log.info("chamada sem aviso de fim apos recusar: fechando aqui")
+            c.aplicar(ch.ENCERRADA, ch.RECUSADA)
+            self.chamada = None
+            prioridade.chamada_em_curso(False)
+            self.SetStatusText("")
+            if self.dlg_chamada is not None and self.dlg_chamada.chamada is c:
+                self.dlg_chamada.fechar()
+            self.fala.falar("Chamada recusada por falta de resposta.",
+                            interromper=True)
+        wx.CallLater(5000, conferir)
+
+    # ---------------------- chamadas em grupo do WhatsApp (experimental)
+    def _chamada_em_grupo_disponivel(self, conv):
+        """Grupo do WhatsApp, com a caixa das chamadas em grupo marcada e a
+        DLL sabendo ligar para grupos."""
+        if conv is None or conv.tipo != "grupo":
+            return False
+        if not self.cfg.get("chamada_grupo_whatsapp"):
+            return False
+        p = self.contas.provedor(conv.conta_id) if self.contas else None
+        return bool(p is not None
+                    and getattr(p, "suporta_chamada_em_grupo", False))
+
+    def _chamada_em_andamento_de(self, conv):
+        """O id da chamada em grupo que ainda dura nesta conversa, ou ''."""
+        if conv is None or not self.cfg.get("chamada_em_andamento_whatsapp"):
+            return ""
+        return self.em_andamento.get(conv.chave, "")
+
+    def _rotulo_do_botao_de_grupo(self, conv):
+        """O texto do botao de chamada numa conversa de grupo ou canal, ou ''
+        se nao ha o que fazer (o botao some)."""
+        if self._chat_de_voz_disponivel(conv):
+            return "Entrar no chat de voz"
+        if self._chamada_em_grupo_disponivel(conv):
+            if self._chamada_em_andamento_de(conv):
+                return "Entrar na chamada em andamento"
+            return "Iniciar chamada em grupo"
+        return ""
+
+    def _atualizar_botao_de_chamada(self):
+        conv = self.indice.get(self.atual) if self.atual is not None else None
+        if conv is None or conv.tipo == "privada":
+            return
+        rotulo = self._rotulo_do_botao_de_grupo(conv)
+        if rotulo and self.botao_chamada.GetLabel() != rotulo:
+            self.botao_chamada.SetLabel(rotulo)
+        mostrar = bool(rotulo) and self.lista_msgs.IsShown()
+        if self.botao_chamada.IsShown() != mostrar:
+            self.botao_chamada.Show(mostrar)
+        self.painel.Layout()
+
+    @seguro
+    def _ligar_para_grupo(self, conv, video=False):
+        """Liga para o grupo ou, se ha chamada em andamento, entra nela. Com
+        `video` (e a caixa do video em grupo), a chamada leva a camera."""
+        if self.estados.get(conv.conta_id) != ev.CONECTADA:
+            bipe("erro")
+            self.fala.falar("A conta não está conectada. Nada foi ligado.",
+                            interromper=True)
+            return
+        p = self._provedor_de_chamada(conv.conta_id)
+        mic, saida = self._dispositivos_da_chamada()
+        video_em_grupo = bool(getattr(p, "suporta_video_em_grupo", False))
+        if video and not video_em_grupo:
+            bipe("erro")
+            self.fala.falar(
+                "Vídeo em chamada em grupo está desligado. Marque Vídeo nas "
+                "chamadas em grupo do WhatsApp em Configurações, Recursos "
+                "experimentais.", interromper=True)
+            return
+        camera = ((self.cfg.get("chamada_camera") or "")
+                  if video_em_grupo else None)
+        if video_em_grupo:
+            self._registrar_destino_de_video(p)
+        em_andamento = self._chamada_em_andamento_de(conv)
+        if em_andamento:
+            log.info("entrando na chamada em grupo em andamento (%s)",
+                     conv.conta_id)
+            self.fala.falar("Entrando na chamada em grupo de %s. %s" % (
+                conv.nome, "Recurso experimental."), interromper=True)
+            p.entrar_chamada_em_andamento(conv.id, em_andamento, mic, saida,
+                                          camera if video else None)
+            return
+        log.info("ligando para um grupo (%s)%s", conv.conta_id,
+                 " com vídeo" if video else "")
+        if video:
+            p.ligar(conv.id, mic, saida, video=True, camera=camera)
+        else:
+            p.ligar(conv.id, mic, saida)
+
+    # ---------------------- chamadas por link do WhatsApp (experimental)
+    def _contas_de_chamada_por_link(self):
+        return [c for c in self._contas_do_servico("whatsapp") if getattr(
+            self.contas.provedor(c[0]), "suporta_chamada_por_link", False)]
+
+    def _conta_para_chamada_por_link(self):
+        """(conta_id, provedor) ou (None, None), falando por que."""
+        contas = self._contas_de_chamada_por_link()
+        if not contas:
+            bipe("erro")
+            self.fala.falar(
+                "Chamadas por link não estão disponíveis. Confira se há uma "
+                "conta do WhatsApp conectada e se a caixa está marcada em "
+                "Configurações, Recursos experimentais.", interromper=True)
+            return None, None
+        conta_id = contas[0][0]
+        if len(contas) > 1:
+            conta_id = self._escolher_da_lista(
+                "Qual conta", "Usar qual conta?", contas, contas[0][0])
+            if conta_id is None:
+                return None, None
+        return conta_id, self.contas.provedor(conta_id)
+
+    @seguro
+    def _entrar_em_chamada_por_link(self):
+        """Menu Chamadas: pergunta o link da chamada e segue o mesmo caminho
+        de abrir o link de uma mensagem."""
+        conta_id, prov = self._conta_para_chamada_por_link()
+        if prov is None:
+            return
+        dlg = wx.TextEntryDialog(
+            self, "Cole o link da chamada (call.whatsapp.com):",
+            "Entrar em chamada por link")
+        try:
+            if dlg.ShowModal() != wx.ID_OK:
+                return
+            texto = dlg.GetValue()
+        finally:
+            dlg.Destroy()
+        info = links_externos.interpretar(texto)
+        if not info or info.get("acao") != "chamada":
+            bipe("erro")
+            self.fala.falar("Isso não parece um link de chamada do "
+                            "WhatsApp.", interromper=True)
+            return
+        self._confirmar_chamada_por_link(
+            conta_id, prov, info["codigo"], info["video"])
+
+    def _confirmar_chamada_por_link(self, conta_id, prov, codigo, video):
+        """Consulta o link (fora da janela) e, se a pessoa confirmar, entra."""
+        if self.estados.get(conta_id) != ev.CONECTADA:
+            bipe("erro")
+            self.fala.falar("A conta não está conectada.", interromper=True)
+            return
+        self.fala.falar("Consultando o link da chamada...", interromper=True)
+
+        def trabalho():
+            try:
+                dados, erro = prov.previa_da_chamada_por_link(codigo, video)
+            except Exception:
+                log.exception("prévia do link de chamada")
+                dados, erro = {}, "Não consegui consultar o link."
+            wx.CallAfter(self._perguntar_chamada_por_link, prov, codigo,
+                         video, dados, erro)
+        threading.Thread(target=trabalho, daemon=True,
+                         name="previa-link-chamada").start()
+
+    @seguro
+    def _perguntar_chamada_por_link(self, prov, codigo, video, dados, erro):
+        if erro:
+            bipe("erro")
+            self.fala.falar(erro, interromper=True)
+            wx.MessageBox(erro, NOME, wx.OK | wx.ICON_WARNING, self)
+            return
+        partes = ["Entrar na chamada por link?"]
+        if dados.get("video") or video:
+            partes.append("É uma chamada de vídeo. A sua câmera começa "
+                          "desligada.")
+        if dados.get("approval") and not dados.get("admin"):
+            partes.append("O anfitrião precisa aprovar a sua entrada.")
+        pergunta = " ".join(partes)
+        self.fala.falar(pergunta, interromper=True)
+        if wx.MessageBox(pergunta, NOME, wx.YES_NO | wx.ICON_QUESTION,
+                         self) != wx.YES:
+            return
+        mic, saida = self._dispositivos_da_chamada()
+        self.fala.falar("Entrando na chamada por link. Recurso "
+                        "experimental.", interromper=True)
+        prov.entrar_chamada_por_link(codigo, bool(video), mic, saida)
+
+    def _chamada_por_link_em_curso(self):
+        """(chamada, provedor) da chamada por link em andamento; fala por que
+        não, se não há."""
+        c = self.chamada
+        p = self._provedor_de_chamada(c.conta_id) if c else None
+        if c is None or not c.ativa or p is None or \
+                not str(c.conversa_id).startswith("link:"):
+            self.fala.falar("Isso só vale dentro de uma chamada por link.",
+                            interromper=True)
+            return None, None
+        return c, p
+
+    @seguro
+    def _sala_de_espera_da_chamada(self):
+        """Quem espera para entrar na chamada por link: deixar entrar ou
+        recusar."""
+        c, p = self._chamada_por_link_em_curso()
+        if c is None:
+            return
+        espera, anfitriao = p.sala_de_espera_da_chamada(c.conversa_id)
+        if not anfitriao:
+            self.fala.falar("Só quem administra o link vê a sala de espera.",
+                            interromper=True)
+            return
+        if not espera:
+            self.fala.falar("Não há ninguém esperando para entrar.",
+                            interromper=True)
+            return
+        dono = self.dlg_chamada if self.dlg_chamada is not None and \
+            self.dlg_chamada.IsShown() else self
+        dlg = DialogoConvidar(
+            dono, espera, "a chamada", "Sala de espera",
+            "Quem está esperando para entrar em %s", "&Escolher")
+        try:
+            if dlg.ShowModal() != wx.ID_OK:
+                return
+            escolhidos = dlg.escolhidos()
+        finally:
+            dlg.Destroy()
+        if not escolhidos:
+            self.fala.falar("Ninguém foi marcado.", interromper=True)
+            return
+        r = wx.MessageBox(
+            "Deixar entrar as %d pessoas marcadas? Sim deixa entrar, Não "
+            "recusa." % len(escolhidos) if len(escolhidos) != 1 else
+            "Deixar entrar a pessoa marcada? Sim deixa entrar, Não recusa.",
+            NOME, wx.YES_NO | wx.CANCEL | wx.ICON_QUESTION, dono)
+        if r == wx.CANCEL:
+            return
+        p.tratar_sala_de_espera(c.conversa_id, [a for a, _n in escolhidos],
+                                r == wx.YES)
+
+    @seguro
+    def _alternar_aprovacao(self):
+        c, p = self._chamada_por_link_em_curso()
+        if c is None:
+            return
+        ligado = not p.aprovacao_para_entrar(c.conversa_id)
+        p.exigir_aprovacao_na_chamada(c.conversa_id, ligado)
+
+    @seguro
+    def _reagir_na_chamada(self):
+        c, p = self._chamada_por_link_em_curso()
+        if c is None:
+            return
+        emoji = self._escolher_da_lista(
+            "Reagir", "Reagir com:",
+            [(e, "%s %s" % (e, n)) for e, n in REACOES_DA_CHAMADA], "👍")
+        if emoji:
+            p.reagir_na_chamada(c.conversa_id, emoji)
+
+    @seguro
+    def _falar_maos_levantadas(self):
+        c, p = self._chamada_por_link_em_curso()
+        if c is None:
+            return
+        nomes = p.maos_levantadas_na_chamada(c.conversa_id)
+        if not nomes:
+            self.fala.falar("Ninguém está com a mão levantada.",
+                            interromper=True)
+        else:
+            self.fala.falar("Mão levantada: %s." % ", ".join(nomes),
+                            interromper=True)
+
+    @seguro
+    def _escolher_video_da_chamada(self):
+        """Ver só o vídeo de uma pessoa, ou voltar para a grade com todos."""
+        c, p = self._chamada_por_link_em_curso()
+        if c is None:
+            return
+        pessoas = p.participantes_com_video_na_chamada(c.conversa_id)
+        if not pessoas:
+            self.fala.falar("Ninguém mandou vídeo ainda.", interromper=True)
+            return
+        escolhas = [("", "Todos, em grade")] + pessoas
+        quem = self._escolher_da_lista(
+            "Vídeo", "Ver o vídeo de quem:", escolhas, "")
+        if quem is None:
+            return
+        p.escolher_video_na_chamada(c.conversa_id, quem or None)
+        self.fala.falar("Mostrando o vídeo de %s." % next(
+            r for v, r in escolhas if v == quem).lower()
+            if quem else "Mostrando todos, em grade.", interromper=True)
+
+    @seguro
+    def _ver_historico_da_chamada(self):
+        c, p = self._chamada_por_link_em_curso()
+        if c is None:
+            return
+        linhas = p.historico_da_chamada_por_link(c.conversa_id)
+        if not linhas:
+            self.fala.falar("Ainda não aconteceu nada na chamada.",
+                            interromper=True)
+            return
+        self._escolher_da_lista(
+            "Histórico da chamada", "O que aconteceu (mais recente por "
+            "último):", [(i, t) for i, t in enumerate(linhas)],
+            len(linhas) - 1)
+
+    @seguro
+    def _alternar_mao_na_chamada(self):
+        c, p = self._chamada_por_link_em_curso()
+        if c is None:
+            return
+        p.alternar_mao_na_chamada(c.conversa_id)
+
+    @seguro
+    def _criar_link_de_chamada(self, video=False):
+        """Menu Chamadas: cria um link de chamada (de voz ou de vídeo) e o
+        copia."""
+        conta_id, prov = self._conta_para_chamada_por_link()
+        if prov is None:
+            return
+        self.fala.falar("Criando o link da chamada...", interromper=True)
+
+        def trabalho():
+            try:
+                link, erro = prov.criar_link_de_chamada(video)
+            except Exception:
+                log.exception("criar link de chamada")
+                link, erro = "", "Não consegui criar o link de chamada."
+            wx.CallAfter(self._link_de_chamada_criado, link, erro)
+        threading.Thread(target=trabalho, daemon=True,
+                         name="criar-link-chamada").start()
+
+    @seguro
+    def _link_de_chamada_criado(self, link, erro):
+        if erro:
+            bipe("erro")
+            self.fala.falar(erro, interromper=True)
+            return
+        bipe("tarefa_pronta")
+        self._copiar_texto(link, "Link da chamada criado e copiado. Cole "
+                                 "onde quiser enviar.")
+
+    def _ev_chamada_em_andamento(self, e):
+        """Um convite de chamada em grupo chegou ou a chamada acabou: o botao
+        da conversa do grupo passa a oferecer Entrar (ou volta a Iniciar)."""
+        chave = (e.conta_id, e.conversa_id)
+        if e.ativa:
+            self.em_andamento[chave] = e.call_id
+        else:
+            self.em_andamento.pop(chave, None)
+        self._atualizar_botao_de_chamada()
+
+    @seguro
+    def _adicionar_participantes(self):
+        """Escolher quem convidar para a chamada em andamento."""
+        c = self.chamada
+        p = self._provedor_de_chamada(c.conta_id) if c else None
+        if c is None or not c.ativa or c.estado != ch.EM_CHAMADA:
+            self.fala.falar("Só dá para adicionar participantes com a "
+                            "chamada em andamento.", interromper=True)
+            return
+        if p is None or not c.suporta_adicionar:
+            self.fala.falar("Adicionar participantes não está disponível. "
+                            "Marque a caixa em Configurações, Recursos "
+                            "experimentais.", interromper=True)
+            return
+        self.fala.falar("Procurando quem convidar.", interromper=True)
+
+        def trabalho():
+            try:
+                candidatos = p.candidatos_da_chamada(c.conversa_id)
+            except Exception:
+                log.exception("erro ao listar quem convidar")
+                candidatos = []
+            wx.CallAfter(self._mostrar_convites, c, p, candidatos)
+        threading.Thread(target=trabalho, name="chamada-candidatos",
+                         daemon=True).start()
+
+    def _mostrar_convites(self, c, p, candidatos):
+        if self.chamada is not c or not c.ativa:
+            return
+        if not candidatos:
+            self.fala.falar("Não há ninguém para convidar.",
+                            interromper=True)
+            return
+        dono = self.dlg_chamada if self.dlg_chamada is not None and \
+            self.dlg_chamada.IsShown() else self
+        dlg = DialogoConvidar(dono, candidatos, c.nome or "a chamada")
+        try:
+            if dlg.ShowModal() != wx.ID_OK:
+                return
+            escolhidos = dlg.escolhidos()
+        finally:
+            dlg.Destroy()
+        if not escolhidos:
+            self.fala.falar("Ninguém foi marcado.", interromper=True)
+            return
+        self.fala.falar("Convidando %d %s." % (
+            len(escolhidos), "pessoa" if len(escolhidos) == 1 else "pessoas"),
+            interromper=True)
+        p.adicionar_participantes_chamada(c.conversa_id, escolhidos)
+
+    def _ev_resultado_de_convites(self, e):
+        self.fala.falar(ch.fala_dos_convites(list(e.resultados)),
+                        interromper=True)
+
+    # ----------------------------------- chat de voz e lives (experimental)
+    def _chat_de_voz_disponivel(self, conv):
+        """O botao e o menu valem em grupo ou canal do Telegram, com a caixa
+        de Configuracoes, Recursos experimentais, marcada."""
+        if conv is None or conv.tipo not in ("grupo", "canal"):
+            return False
+        if not self.cfg.get("chat_de_voz_telegram"):
+            return False
+        p = self.contas.provedor(conv.conta_id) if self.contas else None
+        return bool(p is not None
+                    and getattr(p, "suporta_chat_de_voz", False))
+
+    def _provedor_de_chat_de_voz(self, conta_id):
+        p = self.contas.provedor(conta_id) if self.contas else None
+        if p is not None and getattr(p, "suporta_chat_de_voz", False):
+            return p
+        return None
+
+    @seguro
+    def _entrar_chat_de_voz(self, conv=None):
+        if conv is None:
+            conv = self.indice.get(self.atual) if self.atual is not None \
+                else self._conversa_selecionada()
+        if conv is None:
+            self.fala.falar("Abra ou selecione uma conversa de grupo ou "
+                            "canal do Telegram.", interromper=True)
+            return
+        if not self.cfg.get("chat_de_voz_telegram"):
+            bipe("erro")
+            self.fala.falar("O chat de voz é um recurso experimental. Para "
+                            "usar, marque a caixa em Configurações, Recursos "
+                            "experimentais.", interromper=True)
+            return
+        if not self._chat_de_voz_disponivel(conv):
+            bipe("erro")
+            self.fala.falar("O chat de voz só existe em grupos e canais do "
+                            "Telegram.", interromper=True)
+            return
+        if self.estados.get(conv.conta_id) != ev.CONECTADA:
+            bipe("erro")
+            self.fala.falar("A conta não está conectada.", interromper=True)
+            return
+        if (self.chamada is not None and self.chamada.ativa) or \
+                (self.chat_voz is not None and self.chat_voz.ativo):
+            self.fala.falar("Já há uma chamada ou um chat de voz em "
+                            "andamento.", interromper=True)
+            if self.chat_voz is not None and self.chat_voz.ativo:
+                self._reexibir(self.dlg_chat_voz)
+            return
+        p = self._provedor_de_chat_de_voz(conv.conta_id)
+        mic, saida = self._dispositivos_da_chamada()
+        log.info("chat de voz: pedindo para entrar (%s)", conv.conta_id)
+        self.fala.falar("Procurando o chat de voz de %s. %s" % (
+            conv.nome, cv.AVISO_EXPERIMENTAL), interromper=True)
+        p.entrar_chat_de_voz(conv.id, mic, saida)
+
+    @seguro
+    def _sair_chat_de_voz(self):
+        c = self.chat_voz
+        p = self._provedor_de_chat_de_voz(c.conta_id) if c else None
+        if c is None or not c.ativo or p is None:
+            self.fala.falar("Nenhum chat de voz em andamento.",
+                            interromper=True)
+            return
+        p.sair_chat_de_voz()
+
+    @seguro
+    def _mudo_do_chat_de_voz(self, mudo):
+        c = self.chat_voz
+        p = self._provedor_de_chat_de_voz(c.conta_id) if c else None
+        if c is not None and p is not None and c.estado == cv.DENTRO:
+            p.silenciar_chat_de_voz(mudo)
+
+    @seguro
+    def _mao_do_chat_de_voz(self, sim):
+        c = self.chat_voz
+        p = self._provedor_de_chat_de_voz(c.conta_id) if c else None
+        if c is not None and p is not None and c.estado == cv.DENTRO:
+            p.levantar_mao_chat_de_voz(sim)
+
+    @seguro
+    def _iniciar_chat_de_voz(self):
+        """Cria um chat de voz onde nao ha nenhum. Avisa os membros, entao
+        pergunta antes; so administradores podem."""
+        conv = self.indice.get(self.atual) if self.atual is not None \
+            else self._conversa_selecionada()
+        if conv is None:
+            self.fala.falar("Abra ou selecione uma conversa de grupo ou "
+                            "canal do Telegram.", interromper=True)
+            return
+        if not self.cfg.get("chat_de_voz_iniciar"):
+            bipe("erro")
+            self.fala.falar("Para iniciar um chat de voz, marque a caixa em "
+                            "Configurações, Recursos experimentais.",
+                            interromper=True)
+            return
+        if not self._chat_de_voz_disponivel(conv):
+            bipe("erro")
+            self.fala.falar("Marque também a caixa do chat de voz em "
+                            "Configurações, Recursos experimentais, e use um "
+                            "grupo ou canal do Telegram.", interromper=True)
+            return
+        if self.estados.get(conv.conta_id) != ev.CONECTADA:
+            bipe("erro")
+            self.fala.falar("A conta não está conectada.", interromper=True)
+            return
+        if (self.chamada is not None and self.chamada.ativa) or \
+                (self.chat_voz is not None and self.chat_voz.ativo):
+            self.fala.falar("Já há uma chamada ou um chat de voz em "
+                            "andamento.", interromper=True)
+            return
+        r = wx.MessageBox(
+            "Iniciar um chat de voz em %s? Se ainda não houver um, ele será "
+            "criado e os membros serão avisados. Só administradores podem "
+            "iniciar. Recurso experimental." % conv.nome,
+            "Iniciar chat de voz", wx.YES_NO | wx.NO_DEFAULT |
+            wx.ICON_QUESTION, self)
+        if r != wx.YES:
+            self.fala.falar("Nada foi iniciado.", interromper=True)
+            return
+        p = self._provedor_de_chat_de_voz(conv.conta_id)
+        mic, saida = self._dispositivos_da_chamada()
+        log.info("chat de voz: pedindo para iniciar (%s)", conv.conta_id)
+        self.fala.falar("Iniciando o chat de voz de %s." % conv.nome,
+                        interromper=True)
+        p.entrar_chat_de_voz(conv.id, mic, saida, True)
+
+    def _chat_de_voz_que_fala(self):
+        """O chat de voz em que da para mandar camera, tela e som, ou None
+        (e diz por que)."""
+        c = self.chat_voz
+        if c is None or not c.ativo:
+            self.fala.falar("Nenhum chat de voz em andamento.",
+                            interromper=True)
+            return None
+        if c.estado != cv.DENTRO:
+            self.fala.falar("Ainda não entrou.", interromper=True)
+            return None
+        if c.ouvinte:
+            self.fala.falar("Em uma live você só ouve.", interromper=True)
+            return None
+        return c
+
+    @seguro
+    def _camera_do_chat_de_voz(self):
+        c = self._chat_de_voz_que_fala()
+        p = self._provedor_de_chat_de_voz(c.conta_id) if c else None
+        if c is not None and p is not None:
+            p.camera_chat_de_voz(not c.camera,
+                                 self.cfg.get("chamada_camera") or "")
+
+    @seguro
+    def _trocar_camera_do_chat_de_voz(self, nome):
+        self.cfg.set("chamada_camera", nome)
+        c = self.chat_voz
+        p = self._provedor_de_chat_de_voz(c.conta_id) if c else None
+        if c is not None and p is not None and c.camera:
+            p.camera_chat_de_voz(False)
+            p.camera_chat_de_voz(True, nome)
+
+    @seguro
+    def _tela_do_chat_de_voz(self):
+        c = self._chat_de_voz_que_fala()
+        p = self._provedor_de_chat_de_voz(c.conta_id) if c else None
+        if c is None or p is None:
+            return
+        if not c.suporta_tela:
+            self.fala.falar("Esta conta ainda não compartilha a tela.",
+                            interromper=True)
+            return
+        if c.tela:
+            p.tela_chat_de_voz("parar")
+        else:
+            p.tela_chat_de_voz(
+                "ligar", self.cfg.get("chamada_tela") or "",
+                bool(self.cfg.get("chamada_tela_com_som")) and
+                bool(c.suporta_som_pc))
+
+    @seguro
+    def _trocar_tela_do_chat_de_voz(self, nome):
+        self.cfg.set("chamada_tela", nome)
+        c = self.chat_voz
+        p = self._provedor_de_chat_de_voz(c.conta_id) if c else None
+        if c is not None and p is not None and c.tela:
+            p.tela_chat_de_voz("trocar", nome)
+
+    @seguro
+    def _tela_com_som_do_chat_de_voz(self, marcada):
+        self.cfg.set("chamada_tela_com_som", bool(marcada))
+        c = self.chat_voz
+        p = self._provedor_de_chat_de_voz(c.conta_id) if c else None
+        if c is None or p is None or not c.ativo or not c.tela or \
+                c.estado != cv.DENTRO or not c.suporta_som_pc:
+            return
+        if marcada and not c.som_pc:
+            p.som_pc_chat_de_voz(True, self.cfg.get("chamada_saida_pc") or "")
+        elif not marcada and c.som_pc:
+            p.som_pc_chat_de_voz(False)
+
+    @seguro
+    def _som_pc_do_chat_de_voz(self):
+        c = self._chat_de_voz_que_fala()
+        p = self._provedor_de_chat_de_voz(c.conta_id) if c else None
+        if c is None or p is None:
+            return
+        if not c.suporta_som_pc:
+            self.fala.falar("Esta conta ainda não compartilha o som do "
+                            "computador.", interromper=True)
+            return
+        p.som_pc_chat_de_voz(not c.som_pc,
+                             self.cfg.get("chamada_saida_pc") or "")
+
+    @seguro
+    def _trocar_som_pc_do_chat_de_voz(self, nome):
+        self.cfg.set("chamada_saida_pc", nome)
+        c = self.chat_voz
+        p = self._provedor_de_chat_de_voz(c.conta_id) if c else None
+        if c is not None and p is not None and c.som_pc:
+            p.som_pc_chat_de_voz(True, nome)
+
+    @seguro
+    def _quem_fala_no_chat_de_voz(self):
+        c = self.chat_voz
+        if c is None or not c.ativo or c.estado != cv.DENTRO:
+            self.fala.falar("Nenhum chat de voz em andamento.",
+                            interromper=True)
+            return
+        self.fala.falar(cv.quem_fala(c.participantes), interromper=True)
+
+    def _ev_chat_de_voz_ativo(self, e):
+        """Um chat de voz ou uma live comecou, acabou ou ja estava em
+        andamento: a linha da conversa muda e, se comecou agora, fala."""
+        if not self.cfg.get("chat_de_voz_avisar_inicio"):
+            return
+        chave = (e.conta_id, e.conversa_id)
+        tinha = chave in self.vozes
+        if e.ativo:
+            self.vozes[chave] = bool(e.ao_vivo)
+        else:
+            self.vozes.pop(chave, None)
+        conv = self.indice.get(chave)
+        if conv is None:
+            return
+        if e.ativo and e.iniciou:
+            log.info("chat de voz iniciado (%s)", e.conta_id)
+            self.fala.falar(cv.texto_de_inicio(conv.nome, e.ao_vivo))
+        if e.ativo != tinha or e.iniciou:
+            self._preencher_conversas()
+
+    @seguro
+    def _tempo_no_chat_de_voz(self):
+        c = self.chat_voz
+        if c is None or not c.ativo:
+            self.fala.falar("Nenhum chat de voz em andamento.",
+                            interromper=True)
+        elif c.estado != cv.DENTRO:
+            self.fala.falar("Ainda não entrou.", interromper=True)
+        else:
+            self.fala.falar("Dentro há %s." % cv.falar_duracao(c.segundos()),
+                            interromper=True)
+
+    @seguro
+    def _trocar_dispositivos_do_chat_de_voz(self, microfone, saida):
+        if microfone:
+            self.cfg.set("chamada_microfone", microfone)
+        if saida:
+            self.cfg.set("chamada_saida", saida)
+        c = self.chat_voz
+        p = self._provedor_de_chat_de_voz(c.conta_id) if c else None
+        if c is not None and p is not None:
+            p.trocar_dispositivos_chat_de_voz(microfone, saida)
+
+    def _ev_chat_de_voz(self, e):
+        c = self.chat_voz
+        mesmo = c is not None and c.ativo and \
+            (c.conta_id, c.conversa_id) == (e.conta_id, e.conversa_id)
+        if not mesmo:
+            if e.estado == cv.ENCERRADO:
+                return
+            if self.dlg_chat_voz is not None:
+                self.dlg_chat_voz.fechar()
+            c = self.chat_voz = cv.ChatDeVoz(e.conta_id, e.conversa_id,
+                                             e.nome)
+            antes = (c.mudo, c.mao)
+            antes_m = (False, False, False)
+            c.aplicar(e)
+            mudou = True
+        else:
+            antes = (c.mudo, c.mao)
+            antes_m = (c.camera, c.tela, c.som_pc)
+            mudou = c.aplicar(e)
+        if mudou:
+            log.info("chat de voz: %s %s", c.estado, c.motivo)
+            prioridade.chamada_em_curso(c.ativo)
+            a = cv.apresentar(c)
+            self.SetStatusText(a.titulo)
+            self.fala.falar(a.fala, interromper=True)
+            if a.som:
+                bipe(a.som, servico=self._servico_da_conta(c.conta_id))
+            self._atualizar_dialogo_chat_voz(c)
+            if c.estado == cv.ENCERRADO:
+                self.chat_voz = None
+            return
+        fala_m = cv.fala_do_que_mandamos(
+            antes_m, (c.camera, c.tela, c.som_pc))
+        if e.aviso:
+            self.fala.falar(e.aviso)
+        elif fala_m:
+            self.fala.falar(fala_m, interromper=True)
+        elif (c.mudo, c.mao) != antes:
+            if c.mao != antes[1]:
+                self.fala.falar(cv.fala_mao(c.mao), interromper=True)
+            else:
+                self.fala.falar(cv.fala_falar(c.mudo), interromper=True)
+        self._atualizar_dialogo_chat_voz(c)
+
+    def _atualizar_dialogo_chat_voz(self, c):
+        if self.dlg_chat_voz is not None and self.dlg_chat_voz.chat is c:
+            self.dlg_chat_voz.mostrar()
+            if not c.ativo:
+                self._reexibir(self.dlg_chat_voz)
+            return
+        p = self._provedor_de_chat_de_voz(c.conta_id)
+        mics, saidas = p.dispositivos_de_audio() if p is not None \
+            else ([], [])
+        mic, saida = self._dispositivos_da_chamada()
+        if p is not None and getattr(p, "suporta_video", False) and \
+                self.cfg.get("chat_de_voz_video"):
+            self._registrar_destino_de_video(p)
+        acoes = {
+            "sair": self._sair_chat_de_voz,
+            "falar": self._mudo_do_chat_de_voz,
+            "mao": self._mao_do_chat_de_voz,
+            "quem": self._quem_fala_no_chat_de_voz,
+            "camera": self._camera_do_chat_de_voz,
+            "trocar_camera": self._trocar_camera_do_chat_de_voz,
+            "tela": self._tela_do_chat_de_voz,
+            "trocar_tela": self._trocar_tela_do_chat_de_voz,
+            "tela_com_som": self._tela_com_som_do_chat_de_voz,
+            "som_pc": self._som_pc_do_chat_de_voz,
+            "trocar_som_pc": self._trocar_som_pc_do_chat_de_voz,
+            "tempo": self._tempo_no_chat_de_voz,
+            "trocar": self._trocar_dispositivos_do_chat_de_voz,
+        }
+        self.dlg_chat_voz = DialogoChatDeVoz(
+            self, c, acoes, lambda t: self.fala.falar(t, interromper=True),
+            mics, saidas, mic, saida,
+            ao_fechar=self._chat_de_voz_fechado,
+            ao_ocultar=lambda d: self._ocultar_janela(
+                d, "Janela do chat de voz"),
+            cameras=p.cameras() if p is not None and getattr(
+                p, "suporta_video", False) else (),
+            camera=self.cfg.get("chamada_camera") or "",
+            telas=[n for n, _ in p.telas()] if p is not None and getattr(
+                p, "suporta_video", False) and hasattr(p, "telas") else (),
+            tela=self.cfg.get("chamada_tela") or "",
+            saidas_pc=p.saidas_do_computador() if p is not None and getattr(
+                p, "suporta_som_pc", False) else (),
+            saida_pc=self.cfg.get("chamada_saida_pc") or "",
+            tela_com_som=bool(self.cfg.get("chamada_tela_com_som")))
+        self.dlg_chat_voz.Show()
+        if hasattr(self.dlg_chat_voz, "Raise"):
+            self.dlg_chat_voz.Raise()
+
+    def _chat_de_voz_fechado(self):
+        self.dlg_chat_voz = None
 
     # ------------------------------------------------------------- video
     def _registrar_destino_de_video(self, p):
@@ -5186,6 +6937,8 @@ class Janela(wx.Frame):
         self._quadro_de_video_pendente = False
         if self.dlg_chamada is not None:
             self.dlg_chamada.mostrar_quadro(largura, altura, rgb)
+        elif self.dlg_chat_voz is not None:
+            self.dlg_chat_voz.mostrar_quadro(largura, altura, rgb)
 
     @seguro
     def _alternar_camera(self):
@@ -5314,6 +7067,12 @@ class Janela(wx.Frame):
             return
         self._ocultas = [(n, w) for n, w in self._ocultas
                          if w is not janela] + [(nome, janela)]
+        if janela is getattr(self, "_dlg_gravacao", None):
+            try:
+                tempo = janela.tempo_de_gravacao()
+            except Exception:       # janela fechada enquanto escondia
+                tempo = None
+            self._ao_tempo_da_gravacao(tempo)
         try:
             self.Raise()
         except Exception:
@@ -5357,6 +7116,8 @@ class Janela(wx.Frame):
         except Exception:
             log.exception("mostrar a janela oculta")
         self._ocultas = [(n, w) for n, w in self._ocultas if w is not janela]
+        if janela is getattr(self, "_dlg_gravacao", None):
+            self._ao_tempo_da_gravacao(None)
 
     @seguro
     def _mostrar_oculta(self):
@@ -5487,7 +7248,8 @@ class Janela(wx.Frame):
 
     def _ev_aviso(self, e):
         self.SetStatusText(e.texto)
-        self.fala.falar(e.texto)
+        if getattr(e, "falar", True):
+            self.fala.falar(e.texto)
         if e.grave:
             wx.MessageBox(e.texto, NOME, wx.OK | wx.ICON_WARNING, self)
 
@@ -5524,6 +7286,13 @@ class Janela(wx.Frame):
                 if foco is self.lista_msgs and self.modo_msg:
                     self._sair_selecao(self.lista_msgs)
                     return
+                if self.atual is not None and self.audio is not None and \
+                        self._esc_para_o_audio_aqui(foco):
+                    # o primeiro Esc so para o som; o seguinte faz o que
+                    # seria feito aqui (sair da caixa, fechar a conversa,
+                    # cancelar download etc.)
+                    self._parar_audio()
+                    return
                 if foco is self.caixa or foco in self.botoes_envio:
                     self._sair_da_caixa()
                     return
@@ -5531,7 +7300,6 @@ class Janela(wx.Frame):
                         foco in self._botoes_de_contexto():
                     # nos botoes depois da lista, o mesmo que na lista
                     if not self._cancelar_download() and \
-                            not self._parar_audio() and \
                             not self._voltar_da_respondida():
                         self._esc_da_conversa()
                     return
@@ -5567,6 +7335,22 @@ class Janela(wx.Frame):
             log.error("erro no teclado:\n%s", traceback.format_exc())
             return
         evt.Skip()
+
+    def _esc_para_o_audio_aqui(self, foco):
+        """O Esc para o audio tocando sem janela neste foco? Depende da
+        opcao: so na lista de mensagens (e nos botoes depois dela), em
+        qualquer parte da janela, ou nunca. Valores antigos True/False
+        valem como janela/nunca."""
+        modo = self.cfg.get("esc_para_audio")
+        if modo is True:
+            modo = "janela"
+        elif modo is False:
+            modo = "nunca"
+        if modo == "janela":
+            return True
+        if modo == "nunca":
+            return False
+        return foco is self.lista_msgs or foco in self._botoes_de_contexto()
 
     def _enter_na_caixa(self):
         """O Enter chegou ao controle (o leitor de tela o viu). Por padrao
@@ -5896,6 +7680,8 @@ class Janela(wx.Frame):
         antes = self.atual
         volta = self._busca_global_volta
         self._busca_global_volta = None
+        volta_ao_canal = getattr(self, "_comentarios_volta", None)
+        self._comentarios_volta = None
         self.atual = None
         self.presenca = self.digitando = None
         pa = self.contas.provedor(antes[0]) if antes else None
@@ -5912,6 +7698,9 @@ class Janela(wx.Frame):
         self.lista_conv.SetFocus()
         if volta and volta["chave"] == antes:
             wx.CallAfter(self._busca_global, volta["estado"])
+        elif volta_ao_canal and volta_ao_canal["chave"] == antes and \
+                volta_ao_canal["canal"] is not None:
+            wx.CallAfter(self._abrir_conversa_de, volta_ao_canal["canal"])
 
     def _somente_leitura(self):
         """A conversa aberta nao aceita mensagens da conta? Se sim, avisa."""
@@ -6025,6 +7814,7 @@ class Janela(wx.Frame):
                             "todas as contas.", interromper=True)
             return
         log.info("F5: conversas atualizadas em %.1f s", demorou)
+        uso.registrar_tempo("f5", demorou)
         bipe("tarefa_pronta")
         self.fala.falar("Conversas atualizadas.", interromper=True)
 
@@ -6058,17 +7848,20 @@ class Janela(wx.Frame):
         pode aparecer por outro endereco do que quando foi silenciada."""
         if x.minha or not x.remetente:
             return False
+        return self._remetente_silenciado(x.conta_id, x.conversa_id,
+                                          x.remetente)
+
+    def _remetente_silenciado(self, conta_id, conversa_id, remetente):
         formas = silenciados.formas_do_grupo(
-            self.cfg.get("participantes_silenciados"), x.conta_id,
-            x.conversa_id)
+            self.cfg.get("participantes_silenciados"), conta_id, conversa_id)
         if not formas:
             return False
-        if x.remetente in formas:
+        if remetente in formas:
             return True
-        chave = (x.conta_id, x.remetente)
+        chave = (conta_id, remetente)
         if chave not in self._formas_cache:
             self._formas_cache[chave] = self._formas_do_remetente(
-                x.conta_id, x.remetente)
+                conta_id, remetente)
         return bool(self._formas_cache[chave] & formas)
 
     def _formas_do_remetente(self, conta_id, remetente):
@@ -6088,14 +7881,106 @@ class Janela(wx.Frame):
         if x is None or not self._pode_silenciar(x):
             return
         nome = x.autor or self._quem_enviou(x) or x.remetente
+        apagar = False
+        if self.cfg.get("apagar_dos_silenciados"):
+            apagar = self._perguntar_apagar_silenciado(x, nome)
+            if apagar is None:
+                return
         self.cfg.set("participantes_silenciados", silenciados.com_participante(
             self.cfg.get("participantes_silenciados"), x.conta_id,
             x.conversa_id, x.remetente, nome,
             self._formas_do_remetente(x.conta_id, x.remetente)))
         self._silenciados_mudaram((x.conta_id, x.conversa_id))
+        if apagar:
+            self._apagar_antigas_do_silenciado(x.conta_id, x.conversa_id, nome)
+            return
         self.fala.falar("%s silenciado neste grupo. Para voltar a ver as "
                         "mensagens, use Participantes silenciados nos "
                         "detalhes do grupo." % nome, interromper=True)
+
+    def _perguntar_apagar_silenciado(self, x, nome):
+        """True: silenciar e apagar; False: so silenciar; None: desistiu."""
+        whats = self.contas.servico(x.conta_id) == "whatsapp" \
+            if self.contas else False
+        onde = ("Elas saem daqui e do celular (como \"apagar para mim\": os "
+                "outros membros não ficam sabendo)." if whats else
+                "Elas saem só daqui: no Telegram, apagar em grupo é para "
+                "todos.")
+        dlg = wx.MessageDialog(
+            self, "Silenciar %s e apagar as mensagens dela, as de agora e "
+            "as que chegarem depois? %s Não dá para desfazer." % (nome, onde),
+            "Silenciar participante",
+            wx.YES_NO | wx.CANCEL | wx.CANCEL_DEFAULT | wx.ICON_QUESTION)
+        dlg.SetYesNoCancelLabels("Silenciar e apagar", "Só silenciar",
+                                 "Cancelar")
+        try:
+            r = dlg.ShowModal()
+        finally:
+            dlg.Destroy()
+        if r == wx.ID_CANCEL:
+            return None
+        return r == wx.ID_YES
+
+    def _apagar_antigas_do_silenciado(self, conta_id, conversa_id, nome):
+        """As que o banco guarda de quem acabou de ser silenciado (a leitura
+        fica fora da janela: o grupo pode ter milhares)."""
+        def trabalho():
+            achadas = []
+            try:
+                for (_, _, mid, _, _, data, minha, rem) in \
+                        self.banco.mensagens_para_limpar(conta_id,
+                                                         conversa_id):
+                    if minha or not rem or mid.startswith("local-"):
+                        continue
+                    if self._remetente_silenciado(conta_id, conversa_id, rem):
+                        achadas.append(types.SimpleNamespace(
+                            conta_id=conta_id, conversa_id=conversa_id,
+                            id=mid, minha=False, data=data, remetente=rem))
+            except Exception:
+                log.exception("achar as mensagens do silenciado")
+            wx.CallAfter(self._antigas_do_silenciado_prontas, achadas, nome)
+        threading.Thread(target=trabalho, daemon=True,
+                         name="achar-silenciadas").start()
+
+    @seguro
+    def _antigas_do_silenciado_prontas(self, achadas, nome):
+        self._apagar_silenciadas(achadas)
+        log.info("silenciado: %d mensagens apagadas", len(achadas))
+        self.fala.falar(
+            "%s silenciado neste grupo. %s apagadas." % (
+                nome, self._plural(len(achadas), "mensagem", "mensagens")
+                .capitalize()), interromper=True)
+
+    def _apagar_silenciadas(self, msgs):
+        """Apaga em silencio as mensagens de participantes silenciados: aqui
+        e, no WhatsApp, no celular (so para mim, pela fila com pausas). No
+        Telegram so aqui."""
+        msgs = [x for x in msgs
+                if not x.minha and not x.id.startswith("local-")]
+        if not msgs:
+            return
+        chaves = {(x.conta_id, x.conversa_id, x.id) for x in msgs}
+        limpeza.apagar_mensagens(self.banco, chaves)
+        self._tirar_da_memoria(chaves)
+        por_conta = {}
+        for x in msgs:
+            por_conta.setdefault(x.conta_id, []).append(
+                (x.conversa_id, x.id, False, x.data, x.remetente))
+        for conta_id, itens in por_conta.items():
+            if not self.contas or self.contas.servico(conta_id) != "whatsapp":
+                continue
+            prov = self.contas.provedor(conta_id)
+            if prov is not None:
+                threading.Thread(
+                    target=self._apagar_silenciadas_na_conta,
+                    args=(prov, itens), daemon=True,
+                    name="apagar-silenciadas").start()
+
+    def _apagar_silenciadas_na_conta(self, prov, itens):
+        try:
+            prov.apagar_varias_mensagens(itens, False)
+        except Exception:
+            log.exception("apagar as mensagens do silenciado no celular")
 
     def _silenciados_mudaram(self, chave):
         self._formas_cache.clear()
@@ -6353,10 +8238,7 @@ class Janela(wx.Frame):
         if acao == "baixar":
             self._abrir_midia(False, x)
         elif acao == "ia":
-            if m.extras_de(x)["ia"].get("texto"):
-                self._ia_ver(x)
-            else:
-                self._ia_processar(x)
+            self._transcrever_descrever(x)
         else:
             self._abrir_midia(True, x)
 
@@ -6588,6 +8470,94 @@ class Janela(wx.Frame):
         if apagar:
             self.banco.tirar_pedidos_cwb(apagar)
         return feitos
+    def _conferir_pedidos_de_entrada(self):
+        """Avisa de pedidos de entrada esperando nos grupos do WhatsApp que a
+        pessoa administra. Na primeira vez (ao abrir) diz o que ja esperava;
+        depois, so os pedidos novos. A consulta roda fora da interface."""
+        try:
+            minutos = int(self.cfg.get("pedidos_de_entrada_intervalo") or 15)
+        except (TypeError, ValueError):
+            minutos = 15
+        wx.CallLater(max(1, minutos) * 60 * 1000,
+                     self._conferir_pedidos_de_entrada)
+        if not self.cfg.get("avisar_pedidos_de_entrada"):
+            self._pedidos_vistos = None      # ligar de novo recomeca
+            return
+        if getattr(self, "_conferindo_pedidos", False):
+            return
+        contas = []
+        for dados in self.cfg.contas():
+            prov = self.contas.provedor(dados["id"]) if self.contas else None
+            if prov is not None and self.estados.get(dados["id"]) == \
+                    ev.CONECTADA and dados.get("servico") == "whatsapp":
+                contas.append((dados["id"], dados.get("nome") or "", prov))
+        if not contas:
+            return
+        primeira = getattr(self, "_pedidos_vistos", None) is None
+        vistos = self._pedidos_vistos = (
+            {} if primeira else self._pedidos_vistos)
+        self._conferindo_pedidos = True
+
+        def trabalho():
+            novos = []        # (nome do grupo, quantos novos)
+            total = 0
+            try:
+                for cid, _nome, prov in contas:
+                    for gid, nome in prov.grupos_que_administro():
+                        ok, lista = prov.pedidos_de_entrada(gid)
+                        if not ok:
+                            continue
+                        ids = {p["id"] for p in lista}
+                        antes = vistos.get((cid, gid), set())
+                        vistos[(cid, gid)] = ids
+                        total += len(ids)
+                        n = len(ids - antes)
+                        if n:
+                            novos.append((nome, n, len(ids), prov, gid))
+                        time.sleep(0.5)
+            except Exception:
+                log.exception("conferir pedidos de entrada")
+            finally:
+                wx.CallAfter(self._pedidos_conferidos, novos, primeira)
+        threading.Thread(target=trabalho, daemon=True,
+                         name="conferir-pedidos").start()
+
+    def _pedidos_conferidos(self, novos, primeira):
+        self._conferindo_pedidos = False
+        if not novos:
+            return
+        log.info("pedidos de entrada: %s", [x[:3] for x in novos])
+        from telezapp.interface.grupo_extras import (
+            DialogoAvisoPedidos, texto_do_aviso_de_pedidos)
+        texto = texto_do_aviso_de_pedidos(
+            [(nome, n, tot) for nome, n, tot, _p, _g in novos], primeira)
+        # janela de proposito intrusiva: quem administra o grupo precisa
+        # decidir (ou adiar de caso pensado), nao so ouvir de passagem
+        if getattr(self, "_aviso_de_pedidos_aberto", False):
+            return
+        self._aviso_de_pedidos_aberto = True
+        try:
+            if self.IsIconized() or not self.IsShown():
+                self.Show()
+                self.Iconize(False)
+            self.Raise()
+            aviso = DialogoAvisoPedidos(self, texto)
+            try:
+                aviso.ShowModal()
+                ver = aviso.ver
+            finally:
+                aviso.Destroy()
+            if not ver:
+                return
+            from telezapp.interface.grupo_extras import DialogoPedidos
+            for nome, _n, _tot, prov, gid in novos:
+                dlg = DialogoPedidos(self, prov, gid, nome, self.fala)
+                try:
+                    dlg.ShowModal()
+                finally:
+                    dlg.Destroy()
+        finally:
+            self._aviso_de_pedidos_aberto = False
 
     def _perguntar_atrasadas(self, prov, atrasadas):
         """Sim envia agora, Nao descarta, Cancelar deixa na lista para ver
@@ -6727,13 +8697,25 @@ class Janela(wx.Frame):
             self.fala.falar("Este serviço não cria enquetes.",
                             interromper=True)
             return
-        pedido = ui_nova_enquete.pedir_enquete(
-            self, self.contas.servico(conta_id), self.fala)
+        servico = self.contas.servico(conta_id)
+        avancada = bool(servico == "whatsapp" and getattr(
+            prov, "PODE_ENQUETE_AVANCADA", False)
+            and self.cfg.get("enquetes_avancadas_whatsapp"))
+        if avancada:
+            pedido = ui_nova_enquete.pedir_enquete(
+                self, servico, self.fala, avancada=True)
+        else:
+            pedido = ui_nova_enquete.pedir_enquete(self, servico, self.fala)
         if pedido is None:
             self.caixa.SetFocus()
             return
-        pergunta, opcoes, multipla, anonima = pedido
-        prov.criar_enquete(conversa_id, pergunta, opcoes, multipla, anonima)
+        pergunta, opcoes, multipla, anonima = pedido[:4]
+        if len(pedido) > 4 and pedido[4]:
+            prov.criar_enquete(conversa_id, pergunta, opcoes, multipla,
+                               anonima, avancada=pedido[4])
+        else:
+            prov.criar_enquete(conversa_id, pergunta, opcoes, multipla,
+                               anonima)
         self.fala.falar("Criando a enquete.", interromper=True)
         self.caixa.SetFocus()
 
@@ -6844,6 +8826,9 @@ class Janela(wx.Frame):
         if tipo == "robo_copiar":
             self._copiar_texto(acao.get("texto", ""))
             return
+        if tipo == "formulario":
+            self._abrir_formulario(x, acao, prov)
+            return
         if tipo == "robo_indisponivel":
             bipe("erro")
             self.fala.falar("O TeleZapp PRO não faz isso. Use o aplicativo "
@@ -6865,6 +8850,43 @@ class Janela(wx.Frame):
             self._acoes_enviadas.pop()
             bipe("erro")
             self.fala.falar("Este serviço ainda não responde a botões.")
+
+    @seguro
+    def _abrir_formulario(self, x, acao, prov):
+        """Abre o formulario de uma empresa do WhatsApp: busca os dados fora
+        da janela e depois abre a janela do formulario."""
+        from telezapp.interface import formulario_whatsapp as fw
+        if not fw.disponivel():
+            bipe("erro")
+            self.fala.falar("Os formulários precisam do WebView2 do "
+                            "Windows, que não está disponível.",
+                            interromper=True)
+            return
+        self.fala.falar("Abrindo o formulário...", interromper=True)
+
+        def trabalho():
+            try:
+                dados = prov.buscar_formulario(x, acao)
+            except Exception as e:
+                texto = str(e) if isinstance(e, RuntimeError) else                     "Não consegui abrir o formulário."
+                log.info("formulário: %s", type(e).__name__)
+                wx.CallAfter(lambda: (bipe("erro"), self.fala.falar(
+                    texto, interromper=True)))
+                return
+            wx.CallAfter(self._mostrar_formulario, x, acao, prov, dados)
+        threading.Thread(target=trabalho, daemon=True,
+                         name="formulario-dados").start()
+
+    @seguro
+    def _mostrar_formulario(self, x, acao, prov, dados):
+        from telezapp.interface import formulario_whatsapp as fw
+        janela = fw.JanelaFormulario(
+            self, acao.get("rotulo") or "Formulário", dados,
+            ao_completar=lambda payload: prov.responder_formulario(
+                x, acao, payload),
+            abrir_link=self._abrir_na_internet, falar=self.fala.falar)
+        janela.Show()
+        janela.Raise()
 
     @staticmethod
     def _acao_de_localizacao(x):
@@ -6938,7 +8960,161 @@ class Janela(wx.Frame):
         else:
             opcoes.append(("Baixar a mídia sem abrir",
                            lambda: self._abrir_midia(False, x)))
+        if x.tipo == m.FIGURINHA and x.segundos:
+            opcoes.append(("Tocar o áudio da figurinha",
+                           lambda: self._tocar_audio_da_figurinha(x)))
         return opcoes
+
+    def _tocar_audio_da_figurinha(self, x=None):
+        """Figurinha com som (novidade da Meta): baixa so o audio embutido,
+        separado da imagem, e toca como qualquer audio curto."""
+        if x is None:
+            x = self._mensagem_selecionada()
+        if x is None or x.tipo != m.FIGURINHA or not x.segundos or \
+                x.id.startswith("local-"):
+            return
+        if m.extras_de(x)["apagada"]:
+            bipe("erro")
+            self.fala.falar("Esta mensagem foi apagada pelo autor.",
+                            interromper=True)
+            return
+        if self.banco.foi_limpa(x.conta_id, x.conversa_id, x.id):
+            bipe("erro")
+            self.fala.falar(TEXTO_LIMPA, interromper=True)
+            return
+        provedor = self.contas.provedor(x.conta_id) if self.contas else None
+        if provedor is None or not hasattr(provedor,
+                                           "baixar_audio_da_figurinha"):
+            bipe("erro")
+            self.fala.falar("Não consegui tocar o áudio da figurinha.",
+                            interromper=True)
+            return
+        self.fala.falar("Baixando o áudio da figurinha...", interromper=True)
+
+        def trabalho():
+            try:
+                caminho = provedor.baixar_audio_da_figurinha(x, lambda: False)
+            except Exception as e:
+                texto = str(e) if isinstance(e, ErroMidia) else \
+                    "Não consegui baixar o áudio da figurinha."
+                log.info("áudio da figurinha: %s", type(e).__name__)
+                wx.CallAfter(lambda: (bipe("erro"), self.fala.falar(
+                    texto, interromper=True)))
+                return
+            wx.CallAfter(self._tocar_sem_janela, x, caminho)
+        threading.Thread(target=trabalho, daemon=True,
+                         name="figurinha-audio").start()
+
+    def _transcrever_descrever(self, x=None):
+        """Transcrever/Descrever: com mais de uma mensagem marcada, todas vao
+        numa fila; com uma so, age na mensagem em foco."""
+        if x is None:
+            if self._transcrever_marcadas():
+                return
+            x = self._mensagem_selecionada()
+        if x is None:
+            self.fala.falar("Nenhuma mensagem selecionada.", interromper=True)
+            return
+        if not self._genero_ia(x):
+            bipe("erro")
+            self.fala.falar("Esta mensagem não tem áudio, imagem, vídeo, "
+                            "figurinha nem PDF para transcrever ou descrever.",
+                            interromper=True)
+            return
+        if m.extras_de(x)["ia"].get("texto"):
+            self._ia_ver(x)
+        else:
+            self._ia_processar(x)
+
+    def _transcrever_marcadas(self, exigir_foco=True):
+        """Poem as mensagens marcadas numa fila, uma por vez. Devolve True se
+        a acao foi tomada, mesmo quando nenhuma entrou na fila. O menu de
+        selecao chama sem exigir foco: ele mesmo pode ter tirado o foco."""
+        if not self.modo_msg or (exigir_foco and
+                                 self.FindFocus() is not self.lista_msgs):
+            return False
+        marcadas = self._marcadas_msg()
+        if len(marcadas) < 2:
+            return False
+        if self._fila_ia is not None:
+            self.fala.falar("Ainda estou processando a fila anterior.",
+                            interromper=True)
+            return True
+        if self._lote_resumo is not None:
+            self.fala.falar("Aguarde as mídias do resumo.", interromper=True)
+            return True
+        ja, processar, fora, sem = [], [], [], []
+        for y in marcadas:
+            genero = self._genero_ia(y)
+            if not genero:
+                fora.append(y)
+            elif m.extras_de(y)["ia"].get("texto"):
+                ja.append(y)
+            elif not (self._ia_tem_provedor(genero) or
+                      self._externo_para(genero)):
+                sem.append(y)
+            else:
+                processar.append(y)
+        partes = ["%s na fila" % self._plural(
+            len(processar), "mensagem", "mensagens")]
+        if ja:
+            partes.append("%s já %s texto" % (
+                self._plural(len(ja), "mensagem", "mensagens"),
+                "tinha" if len(ja) == 1 else "tinham"))
+        if fora:
+            partes.append("%s sem mídia" % self._plural(
+                len(fora), "mensagem", "mensagens"))
+        if sem:
+            partes.append("%s sem provedor" % self._plural(
+                len(sem), "mensagem", "mensagens"))
+        self.fala.falar("; ".join(partes) + ".", interromper=True)
+        # a conclusao de cada midia redesenha a lista: limpa as marcas antes
+        self._sair_selecao(self.lista_msgs, falar=False)
+        if not processar or not self._consentir_midias(processar):
+            return True
+        total = len(processar)
+
+        def andou(feitas, total):
+            self.SetStatusText("Processando mídias: %d de %d." %
+                               (feitas, total))
+
+        def fim(falhas):
+            self._fila_ia = None
+            self.SetStatusText("")
+            feitas = total - falhas
+            texto = "%d de %d processadas" % (feitas, total)
+            if falhas:
+                texto += "; " + ("1 falhou" if falhas == 1 else
+                                 "%d falharam" % falhas)
+            texto += "."
+            self.fala.falar(texto, interromper=False)
+            # uma unica janela no fim, em vez de uma por mensagem que falhou
+            wx.MessageBox(texto, NOME, wx.OK | wx.ICON_INFORMATION, self)
+
+        self._fila_ia = FilaDeIA(processar, andou, fim)
+        self._iniciar_fila_ia()
+        return True
+
+    def _iniciar_fila_ia(self):
+        """Inicia a proxima da fila. Se a atual foi recusada na hora (midia
+        limpa, por exemplo), conta como falha e segue."""
+        while self._fila_ia is not None:
+            x = self._fila_ia.proxima()
+            if x is None:
+                return
+            self._ia_processar(x)
+            if x.chave in self._ia_ocupadas or x.chave in self._ia_pendentes:
+                return
+            self._fila_acabou(x.chave, True)
+
+    def _fila_acabou(self, chave, falha=False):
+        """Uma etapa da fila manual terminou: libera a proxima."""
+        fila = self._fila_ia
+        if fila is None or fila.atual is None or chave != fila.atual.chave:
+            return
+        fila.acabou(falha)
+        if self._fila_ia is fila and fila.feitas < fila.total:
+            self._iniciar_fila_ia()
 
     def _opcoes_ia(self, x):
         genero = self._genero_ia(x)
@@ -6959,6 +9135,8 @@ class Janela(wx.Frame):
         genero = self._genero_ia(x)
         if not genero:
             return
+        fila_atual = self._fila_ia
+        em_fila = fila_atual is not None and fila_atual.contem(x.chave)
         tarefa = cat_ia.TAREFA_DO_GENERO[genero]
         ordens = self.cfg.get("ia_ordem") or {}
         ordem = [p for p in ordens.get(tarefa, [])
@@ -7034,7 +9212,7 @@ class Janela(wx.Frame):
                 self.midias.baixar(x)
             if not auto:
                 self.fala.falar("Baixando a mídia primeiro.",
-                                interromper=True)
+                                interromper=not em_fila)
             return
         modelos = dict(self.cfg.get("ia_modelos") or {})
         perfil = self.cfg.get("ia_perfil") or "medio"
@@ -7047,7 +9225,7 @@ class Janela(wx.Frame):
                               if meta.nome.startswith("Bot") else
                               "a " + meta.nome) if meta is not None else
                              cat_ia.PROVEDORES[com_chave[0]].nome),
-                            interromper=True)
+                            interromper=not em_fila)
 
         def trabalho():
             # as automaticas esperam a vez: um grupo cheio de audios nao
@@ -7144,6 +9322,15 @@ class Janela(wx.Frame):
         dialogos.mostrar_texto(self, titulo, resultado.texto, "Descrição")
 
     def _ia_pronto(self, x, genero, resultado, erro, auto=False):
+        """Guarda o resultado e, havendo fila manual, libera a proxima."""
+        try:
+            self._ia_resultado(x, genero, resultado, erro, auto)
+        finally:
+            self._fila_acabou(x.chave, bool(erro))
+
+    def _ia_resultado(self, x, genero, resultado, erro, auto=False):
+        fila_atual = self._fila_ia
+        em_fila = fila_atual is not None and fila_atual.contem(x.chave)
         self._ia_ocupadas.discard(x.chave)
         self._ia_canceladas.discard(x.chave)
         do_lote = x.chave in self._ia_do_lote
@@ -7161,8 +9348,9 @@ class Janela(wx.Frame):
                     erro))[:150])
                 return
             bipe("erro")
-            self.fala.falar(erro, interromper=True)
-            wx.MessageBox(erro, NOME, wx.OK | wx.ICON_WARNING, self)
+            self.fala.falar(erro, interromper=not em_fila)
+            if not em_fila:
+                wx.MessageBox(erro, NOME, wx.OK | wx.ICON_WARNING, self)
             return
         m.atualizar_extras(x, ia={
             "genero": genero, "texto": resultado.texto,
@@ -7190,11 +9378,12 @@ class Janela(wx.Frame):
                 self.fala.falar(aviso)      # sem cortar o que esta falando
             return
         bipe("tarefa_pronta")
-        if genero == "pdf":
+        if genero == "pdf" and not em_fila:
             self._ia_ver(x)
             return
+        # na fila o PDF fala o texto: uma janela por item prenderia a sequencia
         self.fala.falar("%s: %s" % (m.rotulo_da_ia(x).capitalize(), texto),
-                        interromper=True)
+                        interromper=not em_fila)
 
     # ---- redigir, resumir e corrigir textos
     def _ia_texto(self, operacao, texto, pronto, contexto="",
@@ -7548,10 +9737,12 @@ class Janela(wx.Frame):
             dlg.Destroy()
         return {wx.ID_YES: True, wx.ID_NO: False}.get(r)
 
-    def _consentir_midias_do_resumo(self, plano):
+    def _consentir_midias(self, msgs):
         """A permissao de enviar midia aos provedores, de uma vez: uma por uma,
         a IA automatica nao pergunta."""
-        generos = {self._genero_ia(x) for x in plano.processar}
+        generos = {self._genero_ia(x) for x in msgs}
+        if "video" in generos:
+            generos.add("audio")   # a fala do video vai pelos provedores de voz
         usados = [p for g in generos for p in self._provedores_do_genero(g)]
         consentidos = self.cfg.get("ia_consentimento") or []
         novos = [p for p in dict.fromkeys(usados) if p not in consentidos]
@@ -7559,7 +9750,7 @@ class Janela(wx.Frame):
             return True
         nomes = ", ".join(cat_ia.PROVEDORES[p].nome for p in novos)
         r = wx.MessageBox(
-            "Para isso o TeleZapp PRO envia os áudios e as imagens para %s, "
+            "Para isso o TeleZapp PRO envia as mídias para %s, "
             "serviço%s de terceiros, com a sua chave. O que eles fazem com os "
             "dados depende da política de cada um. Continuar e lembrar esta "
             "escolha para %s?" % (nomes, "" if len(novos) == 1 else "s", nomes),
@@ -7569,6 +9760,9 @@ class Janela(wx.Frame):
             return False
         self.cfg.set("ia_consentimento", list(consentidos) + novos)
         return True
+
+    def _consentir_midias_do_resumo(self, plano):
+        return self._consentir_midias(plano.processar)
 
     def _processar_midias_do_resumo(self, msgs, conv, titulo, plano):
         if not self._consentir_midias_do_resumo(plano):
@@ -8319,6 +10513,51 @@ class Janela(wx.Frame):
                     and prov.pessoa_da_mensagem(x) is not None
                     and not x.id.startswith("local-"))
 
+    def _pode_ver_comentarios(self, x):
+        """Post de canal do Telegram que aceita comentarios?"""
+        prov = self.contas.provedor(x.conta_id) if self.contas else None
+        return bool(getattr(prov, "PODE_COMENTAR", False)
+                    and m.extras_de(x)["comentavel"])
+
+    @seguro
+    def _ver_comentarios(self):
+        """Abre, como uma conversa, os comentarios do post selecionado de um
+        canal do Telegram. Esc volta ao canal."""
+        x = self._mensagem_selecionada()
+        if x is None:
+            self.fala.falar("Selecione um post de canal.", interromper=True)
+            return
+        if not self._pode_ver_comentarios(x):
+            self.fala.falar("Esta mensagem não tem comentários.",
+                            interromper=True)
+            return
+        prov = self.contas.provedor(x.conta_id)
+        canal = self.indice.get((x.conta_id, x.conversa_id))
+        resumo = " ".join(m.conteudo(x).split())[:50]
+        self.fala.falar("Abrindo os comentários...", interromper=True)
+
+        def trabalho():
+            try:
+                ok, texto, conv = prov.comentarios_de(
+                    x.conversa_id, x.id, resumo)
+            except Exception:
+                log.exception("comentarios do post")
+                ok, texto, conv = False, "Não consegui abrir os " \
+                    "comentários.", None
+            wx.CallAfter(self._abrir_comentarios, ok, texto, conv, canal)
+        threading.Thread(target=trabalho, daemon=True,
+                         name="comentarios").start()
+
+    def _abrir_comentarios(self, ok, texto, conv, canal):
+        if not ok or conv is None:
+            bipe("erro")
+            self.fala.falar(texto, interromper=True)
+            return
+        self.indice[conv.chave] = conv
+        self._abrir_conversa_de(conv)
+        # Esc nos comentarios volta ao canal, nao a lista de conversas
+        self._comentarios_volta = {"chave": conv.chave, "canal": canal}
+
     def _responder_em_particular(self, x=None):
         """Abre a conversa particular com quem enviou a mensagem do grupo e
         deixa a resposta pronta, citando essa mensagem."""
@@ -8644,7 +10883,8 @@ class Janela(wx.Frame):
             return
         dados = wx.DataObjectComposite()
         arquivos = wx.FileDataObject()
-        arquivos.AddFile(caminho)
+        # a copia colada leva o nome do arquivo, sem o codigo da mensagem
+        arquivos.AddFile(armazem.copia_para_colar(x, caminho))
         dados.Add(arquivos, True)
         if x.tipo == m.FOTO:
             img = wx.Image()
@@ -9750,6 +11990,14 @@ class Janela(wx.Frame):
             log.info("link %s: nenhuma conta conectada do serviço; vai para "
                      "o navegador", info["servico"])
             return False
+        if info["acao"] == "chamada":
+            # so com a caixa das chamadas por link marcada e a DLL pronta;
+            # senao o link segue para o navegador, como antes
+            contas = [c for c in contas if getattr(
+                self.contas.provedor(c[0]), "suporta_chamada_por_link",
+                False)]
+            if not contas:
+                return False
         conta_id = contas[0][0]
         if len(contas) > 1:
             conta_id = self._escolher_da_lista(
@@ -9758,7 +12006,10 @@ class Janela(wx.Frame):
             if conta_id is None:
                 return True
         prov = self.contas.provedor(conta_id)
-        if info["acao"] == "entrar":
+        if info["acao"] == "chamada":
+            self._confirmar_chamada_por_link(
+                conta_id, prov, info["codigo"], info["video"])
+        elif info["acao"] == "entrar":
             self._entrar_no_grupo(None, info["convite"], prov)
         elif info["acao"] == "telefone":
             self._abrir_link_de_telefone(conta_id, info)
@@ -9799,8 +12050,11 @@ class Janela(wx.Frame):
         achado = self._resolver_destino(conta_id, "+" + info["telefone"], nm)
         if achado is None:
             bipe("erro")
-            self.fala.falar("Este número não está no WhatsApp.",
-                            interromper=True)
+            self.fala.falar(
+                "Este número não está no WhatsApp."
+                if info["servico"] == "whatsapp" else
+                "Não achei este número no Telegram. Só acho números que "
+                "estão nos seus contatos.", interromper=True)
             return
         self._abrir_conversa_do_link(conta_id, achado[0], achado[1],
                                      info["texto"])
@@ -9918,6 +12172,8 @@ class Janela(wx.Frame):
         if self._pode_responder_em_particular(sel):
             opcoes.append(("Responder em particular",
                            self._responder_em_particular))
+        if self._pode_ver_comentarios(sel):
+            opcoes.append(("Ver os comentários do post", self._ver_comentarios))
         opcoes += [(rotulo, lambda t=tipo, v=valor: self._copiar_conteudo(
             sel, t, v)) for tipo, rotulo, valor in m.conteudos_copiaveis(
                 sel, MAX_BOTOES_LINK)]
@@ -10033,7 +12289,8 @@ class Janela(wx.Frame):
             "Fale perto do microfone, por até %d segundos. Aperte Enter em "
             "Gravar para começar. Gravando, Enter para e Pausar faz uma pausa; "
             "depois você pode ouvir, gravar de novo ou usar a gravação. Esc "
-            "descarta." % SEGUNDOS_VOZ_NO_STATUS, self.fala)
+            "descarta." % SEGUNDOS_VOZ_NO_STATUS, self.fala,
+            falar_preparando=self.cfg.get("falar_voz_preparando"))
         return gravacao.caminho if gravacao is not None else None
 
     def _pode_recompartilhar(self, x):
@@ -10064,7 +12321,8 @@ class Janela(wx.Frame):
             else:
                 try:
                     anexo = envio.preparar(item.caminho,
-                                           voz=item.tipo_midia == m.VOZ)
+                                           voz=item.tipo_midia == m.VOZ,
+                                           nome=item.nome_arquivo)
                 except envio.ErroEnvio as e:
                     motivo = str(e)
         if item is None or (item.tipo == "arquivo" and anexo is None):
@@ -10325,6 +12583,8 @@ class Janela(wx.Frame):
             return
         self._gravacao_rapida = {"gravador": g, "origem": origem}
         self.SetStatusText("Gravando...")
+        self._tick_titulo_gravacao()
+        self._timer_titulo_gravacao.Start(500)
         # sem anuncio falado: o bipe de "gravando" ja avisa, e a fala poderia
         # entrar na gravacao do som do computador
         if origem == SOM_E_MICROFONE and not g.microfone_disponivel:
@@ -10345,13 +12605,71 @@ class Janela(wx.Frame):
             time.sleep(0.4)         # o bipe nao pode entrar na gravacao
             g.continuar()
             self.SetStatusText("Gravando...")
+            self._tick_titulo_gravacao()
             self.fala.falar("Gravando de novo.", interromper=True)
         else:
             g.pausar()
             bipe("gravacao_parada")
             self.SetStatusText("Gravação pausada")
+            self._tick_titulo_gravacao()
             self.fala.falar("Gravação pausada em %s." % formatar_tempo(
                 g.decorrido), interromper=True)
+
+    @seguro
+    def _tick_titulo_gravacao(self, _e=None):
+        """Tempo da gravacao rapida (sem janela) no titulo da janela principal."""
+        est = self._gravacao_rapida
+        if est is None:
+            return
+        g = est["gravador"]
+        self._tempo_gravacao_titulo = (int(g.decorrido),
+                                       bool(getattr(g, "pausado", False)))
+        self._atualizar_titulo()
+
+    @seguro
+    def _ao_tempo_da_gravacao(self, tempo):
+        """A janela de gravacao avisa o tempo; so entra no titulo principal
+        enquanto ela estiver oculta (com a janela aberta, o tempo esta nela)."""
+        dlg = getattr(self, "_dlg_gravacao", None)
+        if tempo is None or dlg is None or not hasattr(dlg, "IsShown") or \
+                dlg.IsShown():
+            tempo = None
+        if tempo is not None:
+            try:
+                segundos, pausada = tempo
+                tempo = (int(segundos), bool(pausada))
+            except (TypeError, ValueError):
+                tempo = None
+        self._tempo_gravacao_titulo = tempo
+        self._atualizar_titulo()
+
+    def _falar_tempo_da_gravacao(self):
+        """Atalho para saber ha quanto tempo a gravacao rola: vale para a
+        gravacao por atalho e para a janela de gravacao (a fala da janela
+        mesma ja mostra o tempo, mas o atalho funciona sem olhar a tela)."""
+        est = self._gravacao_rapida
+        if est is not None:
+            g = est["gravador"]
+            tempo = (g.decorrido, bool(getattr(g, "pausado", False)))
+        else:
+            dlg = getattr(self, "_dlg_gravacao", None)
+            tempo = None
+            if dlg is not None:
+                try:
+                    tempo = dlg.tempo_de_gravacao()
+                except Exception:       # janela ja fechada enquanto apertou
+                    pass
+        if tempo is None:
+            self.fala.falar("Nenhuma gravação de áudio em andamento.",
+                            interromper=True)
+            return
+        segundos, pausada = tempo
+        if pausada:
+            self.fala.falar("Gravação pausada em %s." % formatar_tempo(
+                segundos), interromper=True)
+        else:
+            self.fala.falar("Gravando há %s." % formatar_tempo(segundos),
+                            interromper=True)
 
     def _descartar_gravacao_rapida(self):
         if self._gravacao_rapida is None:
@@ -10363,6 +12681,9 @@ class Janela(wx.Frame):
     def _terminar_gravacao_rapida(self, enviar):
         """Para a gravacao do atalho: envia como nota de voz ou descarta."""
         est, self._gravacao_rapida = self._gravacao_rapida, None
+        self._timer_titulo_gravacao.Stop()
+        self._tempo_gravacao_titulo = None
+        self._atualizar_titulo()
         if est is None:
             return
         g = est["gravador"]
@@ -10372,18 +12693,48 @@ class Janela(wx.Frame):
             bipe("erro")
             self.fala.falar("Gravação descartada.", interromper=True)
             return
-        try:
-            gravacao = g.parar()
-        except ErroGravacao as e:
-            bipe("erro")
-            self.fala.falar(str(e), interromper=True)
+        chave = self.atual
+        if g.decorrido < LONGA_PARA_CODIFICAR_NA_HORA:
+            try:
+                gravacao = g.parar()
+            except ErroGravacao as e:
+                bipe("erro")
+                self.fala.falar(str(e), interromper=True)
+                return
+            self._gravacao_rapida_pronta(est["origem"], chave, gravacao)
             return
+        # gravacao longa: converter para Ogg/Opus leva alguns segundos; e
+        # feito em segundo plano e a voz sai sozinha quando termina
         bipe("gravacao_parada")
+        if self.cfg.get("falar_voz_preparando"):
+            self.fala.falar("Preparando a gravação de %s..." % formatar_tempo(
+                g.decorrido), interromper=True)
+
+        def depois(gravacao, erro):
+            if erro is not None:
+                bipe("erro")
+                self.fala.falar(str(erro), interromper=True)
+                return
+            self._gravacao_rapida_pronta(est["origem"], chave, gravacao,
+                                         com_bipe=False)
+        parar_em_segundo_plano(g, depois)
+
+    @seguro
+    def _gravacao_rapida_pronta(self, origem, chave, gravacao, com_bipe=True):
+        """A gravacao do atalho esta convertida: envia como nota de voz."""
+        if com_bipe:
+            bipe("gravacao_parada")
         log.info("gravação rápida (%s) de %.0fs pronta para enviar",
-                 est["origem"], gravacao.segundos)
+                 origem, gravacao.segundos)
         if gravacao.silenciosa:
             self.fala.falar("Atenção: a gravação saiu quase em silêncio.",
                             interromper=True)
+        if self.atual != chave and chave is not None:
+            # a pessoa mudou de conversa enquanto a voz era preparada: ela
+            # vai para a conversa onde a gravacao foi parada
+            conv = self.indice.get(chave)
+            if conv is not None:
+                self._abrir_conversa_de(conv)
         # estereo (M4A) e mensagem de voz no WhatsApp; no Telegram, audio
         self._enviar_arquivo(gravacao.caminho, temporario=True,
                              voz=gravacao.como_voz_em(self._servico_do_envio()))
@@ -10433,6 +12784,8 @@ class Janela(wx.Frame):
             self, lambda: self._novo_gravador(pasta, origem_gravada, 3600),
             titulo, instrucao, self.fala, microfone=microfone,
             ao_terminar=lambda g: self._gravacao_pronta(origem, chave, g),
+            falar_preparando=self.cfg.get("falar_voz_preparando"),
+            ao_tempo=self._ao_tempo_da_gravacao,
             ocultar=lambda d: self._ocultar_janela(d, "Janela da gravação"))
 
     @seguro
@@ -10509,13 +12862,14 @@ class Janela(wx.Frame):
         if legenda:
             self.caixa.Clear()
         self._preencher_mensagens()
-        texto = "Enviando %s, %s." % (m.NOMES_TIPOS[anexo.tipo],
-                                      m.tamanho_legivel(anexo.tamanho))
-        if anexo.aviso:
-            texto += " " + anexo.aviso
-        if resposta:
-            texto += " Como resposta."
-        self.fala.falar(texto, interromper=True)
+        if anexo.tipo != m.VOZ or self.cfg.get("falar_voz_enviada"):
+            texto = "Enviando %s, %s." % (m.NOMES_TIPOS[anexo.tipo],
+                                          m.tamanho_legivel(anexo.tamanho))
+            if anexo.aviso:
+                texto += " " + anexo.aviso
+            if resposta:
+                texto += " Como resposta."
+            self.fala.falar(texto, interromper=True)
         mencoes = self.mencoes if legenda else []
         if legenda:
             self.mencoes = []
@@ -10673,6 +13027,7 @@ class Janela(wx.Frame):
         except FormatoNaoSuportado:
             return False
         motor.velocidade = self._velocidade()
+        motor.volume = self._volume() / 100.0
         motor.tocar()
         self.audio = (x.chave, motor)
         self._marcar_ouvida(x)
@@ -10726,12 +13081,24 @@ class Janela(wx.Frame):
         self._atualizar_botoes()
         self._aplicar_texto_adiado()
 
-    def _aplicar_texto_adiado(self):
-        """A selecao mudou: agora o item antigo pode receber o texto novo sem
-        o leitor de tela falar."""
-        if self._texto_adiado:
-            self._texto_adiado = False
-            self._preencher_mensagens()
+    def _aplicar_texto_adiado(self, forcar=False):
+        """O item antigo (que deixou de estar selecionado) recebe o texto
+        novo, mas so quando a lista nao esta em foco: SetString no ListBox do
+        Windows tira e poe o item de volta, e o JAWS, ao descer com a seta
+        logo depois de ouvir uma voz, falava de novo a janela e a posicao do
+        item. Com a lista em foco o texto espera o foco sair (forcar) ou a
+        proxima atualizacao normal da lista."""
+        if not self._texto_adiado:
+            return
+        if not forcar and self.FindFocus() is self.lista_msgs:
+            return
+        self._texto_adiado = False
+        self._preencher_mensagens()
+
+    def _ao_sair_da_lista(self, evt):
+        if evt is not None:
+            evt.Skip()
+        self._aplicar_texto_adiado(forcar=True)
 
     def _vigiar_audio(self, motor):
         """Libera o dispositivo de som quando o audio acaba."""
@@ -10753,7 +13120,10 @@ class Janela(wx.Frame):
         (baixando antes, se preciso). Nao mexe na selecao da lista.
         so_seguidos: para na primeira mensagem que nao for audio, em vez de
         pular ate o proximo audio. Devolve False se nao havia proximo."""
-        lista = self.cache.get((chave[0], chave[1]), [])
+        # so o que a lista mostra: o participante silenciado nao toca
+        # nem quebra a sequencia de quem esta seguida
+        lista = [x for x in self.cache.get((chave[0], chave[1]), [])
+                 if x.chave == chave or not self._escondida(x)]
         achou = False
         for x in lista:
             if achou and so_seguidos and (
@@ -10853,12 +13223,29 @@ class Janela(wx.Frame):
         self.cfg.set("audio_velocidade", valor)
         if self.audio is not None:
             self.audio[1].velocidade = valor
-        self.fala.falar("Velocidade %s" % vel.rotulo(valor),
-                        interromper=True)
+        # um instante depois: o atalho de menu faz o foco passar por uma janela
+        # de menu e voltar, e o leitor (JAWS) corta a fala que ja estava saindo
+        texto = "Velocidade %s" % vel.rotulo(valor)
+        wx.CallLater(150, lambda: self.fala.falar(texto, interromper=True))
 
     def _mudar_velocidade(self, direcao):
         self._aplicar_velocidade(vel.proxima(
             self._velocidade(), self._passo_velocidade(), direcao))
+
+    def _volume(self):
+        """0 e um volume valido (mudo), entao nao usar `or 100` aqui."""
+        valor = self.cfg.get("volume_reproducao")
+        return 100 if valor is None else int(valor)
+
+    def _mudar_volume(self, delta):
+        """Muda o volume de 5 em 5%, entre 0 e 100. Vale para o audio que ja
+        toca e fica guardado para as proximas mensagens e players."""
+        novo = max(0, min(100, self._volume() + delta))
+        self.cfg.set("volume_reproducao", novo)
+        if self.audio is not None:
+            self.audio[1].volume = novo / 100.0
+        texto = "Volume %d%%" % novo
+        wx.CallLater(150, lambda: self.fala.falar(texto, interromper=True))
 
     def _escolher_velocidade(self):
         valores = vel.valores(self._passo_velocidade())
@@ -11128,6 +13515,8 @@ class Janela(wx.Frame):
 
     def _ev_midia_baixada(self, e):
         chave = (e.conta_id, e.conversa_id, e.mensagem_id)
+        fila_atual = self._fila_ia
+        em_fila = fila_atual is not None and fila_atual.contem(chave)
         self._fechar_barra_de_transferencia(("baixando",) + chave)
         if self.progresso_midias.pop(chave, None) is not None:
             self._atualizar_titulo()
@@ -11137,6 +13526,7 @@ class Janela(wx.Frame):
         if e.cancelada:
             self._copia_pendente.pop(chave, None)
             self._ia_pendentes.pop(chave, None)
+            self._fila_acabou(chave, True)
             self._midia_do_resumo_acabou(chave, True)
             if pedida:
                 self.fala.falar("Download cancelado.", interromper=True)
@@ -11144,8 +13534,13 @@ class Janela(wx.Frame):
         if e.erro:
             self._copia_pendente.pop(chave, None)
             self._ia_pendentes.pop(chave, None)
+            self._fila_acabou(chave, True)
             self._midia_do_resumo_acabou(chave, True)
-            if pedida or not e.automatica:
+            if em_fila:
+                # a janela de erro viria uma por item e travaria a fila;
+                # o resumo no fim ja diz quantas falharam
+                self.fala.falar(e.erro, interromper=False)
+            elif pedida or not e.automatica:
                 bipe("erro")
                 self.fala.falar(e.erro, interromper=True)
                 wx.MessageBox(e.erro, NOME, wx.OK | wx.ICON_WARNING, self)
@@ -11344,6 +13739,9 @@ class Janela(wx.Frame):
             for erro in valor.get("erros", []):
                 self.fala.falar(erro)
         elif chave == "ia_credenciais":
+            if valor.get("url") is not None:
+                self.cfg.set("ia_url_personalizada",
+                             prov_ia.definir_url_personalizada(valor["url"]))
             for prov, k in valor["chaves"].items():
                 self.cofre_ia.guardar(prov, k)
             modelos = dict(self.cfg.get("ia_modelos") or {})
@@ -11390,6 +13788,8 @@ class Janela(wx.Frame):
                 self._carregar_eco()
             elif chave == "chamada_retornar_sem_audio":
                 self._carregar_eco()
+            elif chave == "sons_sem_cortar":
+                definir_sem_cortar(valor)
             elif chave in ("ia_linha_descricao", "ia_linha_transcricao"):
                 self._carregar_limites_ia()
                 if self.atual is not None:
@@ -11449,9 +13849,10 @@ class Janela(wx.Frame):
         """Passa ao modulo de sons o que a pessoa escolheu para cada evento."""
         ativo = self.cfg.get("pacote_de_sons")
         if ativo not in dict(pacotes_de_som.listar()):
-            ativo = pacotes_de_som.PADRAO
+            ativo = pacotes_de_som.DE_FABRICA
         desativados = (self.cfg.get("sons_desativados") or {}).get(ativo, [])
         definir_sons(pacotes_de_som.mapa(ativo, desativados))
+        definir_sem_cortar(self.cfg.get("sons_sem_cortar"))
         definir_tom_de_chamada(self.cfg.get("tom_de_chamada"))
 
     def _aplicar_privacidade_conta(self, mudancas):
@@ -11968,6 +14369,54 @@ class Janela(wx.Frame):
         if copia_oficial.nao_oficial(estado):
             wx.CallAfter(self._alertar_copia, estado)
 
+    def _conferir_dados_ao_abrir(self):
+        """Em segundo plano: o banco esta inteiro? Os dados estao em disco
+        que pode sumir? Avisa so quando ha o que fazer."""
+        try:
+            for onde, arquivo in getattr(self.banco, "arquivos", list)():
+                estado, detalhe, segundos = saude_dados.conferir_banco(arquivo)
+                try:
+                    tamanho = os.path.getsize(arquivo)
+                except OSError:
+                    tamanho = 0
+                uso.registrar_banco(estado, segundos, tamanho)
+                log.info("conferência do banco %s: %s em %.1f s%s", onde,
+                         estado, segundos, " (%s)" % detalhe if detalhe
+                         else "")
+                if estado == "danificado":
+                    wx.CallAfter(self._alertar_banco, onde, detalhe)
+            if self.cfg.get("avisar_disco_externo"):
+                pasta = config.pasta_dados()
+                tipo = saude_dados.tipo_do_disco(pasta)
+                uso.registrar_fato("disco", tipo or "interno")
+                log.info("disco dos dados (%s): %s", pasta, tipo or
+                         "interno ou desconhecido")
+                if tipo:
+                    wx.CallAfter(self._alertar_disco, tipo, pasta)
+        except Exception:
+            log.exception("conferência dos dados")
+
+    @seguro
+    def _alertar_banco(self, onde, detalhe):
+        if self._ocupado_para_avisar():
+            wx.CallLater(30000, self._alertar_banco, onde, detalhe)
+            return
+        if onde in self._bancos_alertados:
+            return
+        self._bancos_alertados.add(onde)
+        bipe("erro")
+        wx.MessageBox(saude_dados.aviso_do_banco(onde, detalhe, NOME),
+                      "Banco de conversas com defeito", wx.OK | wx.ICON_ERROR,
+                      self)
+
+    @seguro
+    def _alertar_disco(self, tipo, pasta):
+        if self._ocupado_para_avisar():
+            wx.CallLater(30000, self._alertar_disco, tipo, pasta)
+            return
+        wx.MessageBox(saude_dados.aviso_do_disco(tipo, pasta, NOME),
+                      "Dados em disco externo", wx.OK | wx.ICON_WARNING, self)
+
     @seguro
     def _alertar_copia(self, estado):
         if self._ocupado_para_avisar():
@@ -12058,7 +14507,7 @@ class Janela(wx.Frame):
         pode = bool(getattr(sys, "frozen", False) and lanc.url_zip
                     and lanc.url_hash)
         dlg = DialogoAtualizacao(self, lanc, VERSAO, pode,
-                                 config.pasta_dados())
+                                 config.pasta_dados(), self.fala)
         try:
             dlg.ShowModal()
             escolha = dlg.escolha
@@ -12219,6 +14668,16 @@ class Janela(wx.Frame):
             evt.Veto()
             self._esconder_na_bandeja()
             return
+        if self._fila_enc and not windows:
+            r = wx.MessageBox(
+                "Ainda há %d envios na fila do encaminhamento. Fechar o "
+                "TeleZapp PRO descarta o que falta. Fechar mesmo?" %
+                len(self._fila_enc), NOME,
+                wx.YES_NO | wx.NO_DEFAULT | wx.ICON_QUESTION, self)
+            if r != wx.YES:
+                if hasattr(evt, "Veto"):
+                    evt.Veto()
+                return
         if self.chamada is not None and self.chamada.ativa and not windows:
             r = wx.MessageBox(
                 "Há uma chamada em andamento. Fechar o TeleZapp PRO encerra a "

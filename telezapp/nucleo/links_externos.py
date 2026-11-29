@@ -7,11 +7,14 @@ e destes servicos (ou que o TeleZapp PRO nao sabe abrir): esse segue para o
 navegador. Chaves:
   servico   "telegram" ou "whatsapp"
   acao      "entrar" (grupo ou canal por convite), "usuario" (Telegram: uma
-            pessoa, robo, grupo ou canal pelo @) ou "telefone" (WhatsApp)
+            pessoa, robo, grupo ou canal pelo @), "telefone" (WhatsApp, ou Telegram por
+            tg://resolve?phone=) ou
+            "chamada" (WhatsApp: entrar numa chamada por link)
   convite   "entrar": a acao no formato de nucleo.grupo e do provedor
   usuario, start, startapp, app, texto   "usuario"; start e startapp ficam
             None quando o link nao os traz (startapp pode vir vazio)
   telefone, texto   "telefone"
+  codigo, video     "chamada" (WhatsApp: call.whatsapp.com/voice|video/CODIGO)
 """
 import re
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -23,6 +26,8 @@ HOSTS_WHATSAPP_CONVERSA = {"wa.me", "www.wa.me", "api.whatsapp.com",
                            "web.whatsapp.com", "www.whatsapp.com"}
 HOSTS_WHATSAPP_CONVITE = {"chat.whatsapp.com", "whatsapp.com",
                           "www.whatsapp.com"}
+HOST_WHATSAPP_CHAMADA = "call.whatsapp.com"
+RE_CODIGO_DE_CHAMADA = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 # caminhos de t.me que nao sao o @ de ninguem
 RESERVADOS = {"joinchat", "addstickers", "addemoji", "share", "proxy", "socks",
               "login", "setlanguage", "addtheme", "bg", "boost", "iv",
@@ -75,19 +80,62 @@ def _telegram_tg(host, q):
     if host == "join":
         return _convite_telegram(_um(q, "invite"))
     if host == "resolve":
+        if not _um(q, "domain") and _um(q, "phone"):
+            # tg://resolve?phone=: a pessoa pelo telefone (so acha quem esta
+            # nos contatos da conta)
+            return _telefone(_um(q, "phone"), q, "telegram")
         return _usuario(_um(q, "domain"), q, _um(q, "appname") or "")
     return None
 
 
-def _telefone(numero, q):
+def _telefone(numero, q, servico="whatsapp"):
     digitos = re.sub(r"\D", "", numero or "")
     if not 8 <= len(digitos) <= 15:
         return None
-    return {"servico": "whatsapp", "acao": "telefone", "telefone": digitos,
+    return {"servico": servico, "acao": "telefone", "telefone": digitos,
             "texto": _um(q, "text") or ""}
 
 
+def _chamada_por_link(partes):
+    """call.whatsapp.com/voice/CODIGO ou /video/CODIGO."""
+    if len(partes) != 2 or partes[0] not in ("voice", "video") or \
+            not RE_CODIGO_DE_CHAMADA.match(partes[1]):
+        return None
+    return {"servico": "whatsapp", "acao": "chamada", "codigo": partes[1],
+            "video": partes[0] == "video"}
+
+
+def _convite_do_codigo(codigo, canal=False):
+    """Convite de grupo (ou de canal) a partir so do codigo."""
+    codigo = (codigo or "").strip()
+    if canal:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{10,64}", codigo):
+            return None
+        convite = {"codigo": codigo, "modo": "canal"}
+    else:
+        if not re.fullmatch(r"[A-Za-z0-9]{10,64}", codigo):
+            return None
+        convite = {"codigo": codigo}
+    return {"servico": "whatsapp", "acao": "entrar", "convite": convite}
+
+
+def _whatsapp_app(host, partes, q):
+    """Links whatsapp://. A pagina de convite do navegador ("Continuar para
+    o chat") abre whatsapp://chat?code=CODIGO; canais, whatsapp://channel/
+    CODIGO; e o de conversa, whatsapp://send?phone=."""
+    if host == "send":
+        return _telefone(_um(q, "phone"), q)
+    if host == "chat":
+        return _convite_do_codigo(_um(q, "code"))
+    if host == "channel":
+        return _convite_do_codigo(partes[0] if partes else _um(q, "code"),
+                                  canal=True)
+    return None
+
+
 def _whatsapp_web(host, partes, q, url):
+    if host == HOST_WHATSAPP_CHAMADA:
+        return _chamada_por_link(partes)
     if host in HOSTS_WHATSAPP_CONVITE and (
             host == "chat.whatsapp.com" or partes[:1] == ["channel"]):
         convite = ng.acao_do_link(url)
@@ -95,6 +143,8 @@ def _whatsapp_web(host, partes, q, url):
             if convite else None
     if host not in HOSTS_WHATSAPP_CONVERSA:
         return None
+    if partes[:1] == ["accept"]:        # api.whatsapp.com/accept?code=CODIGO
+        return _convite_do_codigo(_um(q, "code"))
     if host in ("wa.me", "www.wa.me"):
         return _telefone(partes[0], q) if partes else None
     if partes[:1] == ["send"]:
@@ -117,7 +167,7 @@ def interpretar(url):
     if esquema == "tg":
         return _telegram_tg(host, q)
     if esquema == "whatsapp":
-        return _telefone(_um(q, "phone"), q) if host == "send" else None
+        return _whatsapp_app(host, partes, q)
     if esquema not in ("http", "https"):
         return None
     if host in HOSTS_TELEGRAM:

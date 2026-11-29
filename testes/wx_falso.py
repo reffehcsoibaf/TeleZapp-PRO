@@ -34,12 +34,13 @@ WXK_UP, WXK_DOWN, WXK_HOME, WXK_END, WXK_PAGEUP, WXK_PAGEDOWN = range(
 LC_REPORT = LC_SINGLE_SEL = LC_NO_HEADER = LC_VIRTUAL = 0
 EVT_LIST_ITEM_ACTIVATED = object()
 EVT_CLOSE = EVT_CHAR_HOOK = EVT_MENU = EVT_LISTBOX_DCLICK = object()
-EVT_CONTEXT_MENU = EVT_KEY_DOWN = EVT_BUTTON = EVT_LISTBOX = object()
+EVT_CONTEXT_MENU = EVT_KEY_DOWN = EVT_BUTTON = EVT_LISTBOX = EVT_KILL_FOCUS = object()
+EVT_CHILD_FOCUS = EVT_LEFT_DOWN = object()
 EVT_CHAR = object()
 EVT_SET_FOCUS = object()
 TE_PASSWORD = 2048
 EVT_CHOICE = EVT_TEXT = EVT_CHECKBOX = EVT_SPINCTRL = object()
-EVT_CHECKLISTBOX = object()
+EVT_CHECKLISTBOX = EVT_TIMER = object()
 DefaultPosition = (-1, -1)
 mensagens = []          # o que passou por MessageBox
 resposta_messagebox = [NO]
@@ -79,12 +80,25 @@ class Janela:
         self.vivo = True
         criados.append(self)
 
+    def GetBestSize(self):
+        class Tamanho(tuple):
+            width, height = property(lambda s: s[0]), property(lambda s: s[1])
+        return Tamanho((80, 23))
+
     def Bind(self, *a, **k):
         # guarda o tratador de cada evento, para os testes o chamarem
         if len(a) >= 2:
             if not hasattr(self, "ligacoes"):
                 self.ligacoes = {}
             self.ligacoes[a[0]] = a[1]
+            id_ = k.get("id")
+            if id_ is None and len(a) > 2:
+                origem = a[2]
+                id_ = origem.GetId() if hasattr(origem, "GetId") else origem
+            if id_ is not None:
+                if not hasattr(self, "ligacoes_por_id"):
+                    self.ligacoes_por_id = {}
+                self.ligacoes_por_id[(a[0], id_)] = a[1]
 
     def Show(self, v=True):
         self.visivel = v
@@ -95,6 +109,9 @@ class Janela:
     def SetName(self, nome):
         self.nome_acessivel = nome
 
+    def GetId(self):
+        return getattr(self, "id", ID_ANY)
+
     def Close(self, *a):
         self.vivo = False
 
@@ -103,6 +120,10 @@ class Janela:
 
     def SetFocus(self):
         _foco[0] = self
+
+    def PopupMenu(self, menu, pos=None):
+        self.menu_popup = menu
+        return True
 
     def IsShown(self):
         return getattr(self, "visivel", True) is not False
@@ -260,6 +281,11 @@ class Dialog(Frame):
 
     def Show(self, v=True):
         self.mostrado = v
+        self.visivel = v
+
+    def Hide(self):
+        self.mostrado = False
+        self.visivel = False
 
     def CreateStdDialogButtonSizer(self, flags):
         return None
@@ -378,9 +404,9 @@ class StaticText(Janela):
 
 
 class ListBox(Janela):
-    def __init__(self, *a, **k):
+    def __init__(self, *a, choices=(), **k):
         super().__init__()
-        self.itens, self.sel = [], -1
+        self.itens, self.sel = list(choices), -1
 
     def Freeze(self):
         pass
@@ -412,6 +438,9 @@ class ListBox(Janela):
 
     def GetString(self, i):
         return self.itens[i]
+
+    def GetStrings(self):
+        return list(self.itens)
 
     def selecionado(self):
         return self.itens[self.sel] if self.sel >= 0 else None
@@ -519,8 +548,15 @@ class TextCtrl(Janela):
         if getattr(self, "tudo_selecionado", False):
             self.valor, self.tudo_selecionado = "", False
         self.valor += texto
+        self.ponto = len(self.valor)
 
     def SetInsertionPoint(self, i):
+        self.ponto = i
+
+    def GetInsertionPoint(self):
+        return getattr(self, "ponto", 0)
+
+    def ShowPosition(self, i):
         pass
 
     def SetInsertionPointEnd(self):
@@ -555,6 +591,23 @@ class Button(Janela):
         self.ativo = False
 
 
+class Timer:
+    """Guarda intervalo e estado; o teste chama o handler de `dlg`."""
+    def __init__(self, pai=None, *a, **k):
+        self.pai = pai
+        self.intervalo = 0
+        self.ativo = False
+
+    def Start(self, ms=0):
+        self.intervalo = ms
+        self.ativo = True
+        return True
+
+    def Stop(self):
+        self.ativo = False
+        return True
+
+
 class BoxSizer:
     def __init__(self, *a):
         pass
@@ -563,6 +616,9 @@ class BoxSizer:
         pass
 
     def Clear(self, *a, **k):
+        pass
+
+    def SetMinSize(self, *a, **k):
         pass
 
 
@@ -578,6 +634,9 @@ class MenuItem:
 
     def GetId(self):
         return self.id
+
+    def GetLabel(self):
+        return self.rotulo
 
     def SetItemLabel(self, rotulo):
         self.rotulo = rotulo
@@ -599,6 +658,14 @@ class Menu:
     def __init__(self, *a, **k):
         self.itens = []
         self.submenus = []
+        self.ligacoes = {}
+        self.destruido = False
+
+    def Bind(self, evento, handler, item=None, **k):
+        self.ligacoes[item.GetId() if item is not None else "todos"] = handler
+
+    def Destroy(self):
+        self.destruido = True
 
     def Append(self, *a, **k):
         item = MenuItem()

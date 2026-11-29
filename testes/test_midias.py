@@ -50,6 +50,13 @@ def test_extensoes():
     assert armazem.extensao("video/mp4", m.VIDEO) == ".mp4"
     assert armazem.extensao("", m.FOTO) == ".jpg"
     assert armazem.extensao("application/pdf", m.DOCUMENTO, "a.PDF") == ".pdf"
+    # extensao longa do nome (addon do NVDA) nao pode virar .bin
+    assert armazem.extensao("application/octet-stream", m.DOCUMENTO,
+                            "claude-1.0.nvda-addon") == ".nvda-addon"
+    # sem extensao no nome nem tipo util: entrega sem extensao, nunca .bin
+    assert armazem.extensao("application/octet-stream", m.DOCUMENTO,
+                            "relatorio") == ""
+    assert armazem.extensao("", m.DOCUMENTO) == ""
     assert armazem.com_extensao("x/a.pdf", ".pdf") == "x/a.pdf"
     assert armazem.com_extensao("x/a", ".pdf") == "x/a.pdf"
 
@@ -186,6 +193,19 @@ def test_baixar_automatico_so_quando_configurado_e_dentro_do_limite(g):
     g.cfg.set("midias_limite_auto_mb", 50)
     nova(g, msg("G", tamanho=30 * 1048576))
     assert fim(g.fila).mensagem_id == "G"
+
+
+def test_status_nunca_baixa_sozinho_mesmo_no_automatico(g):
+    g.cfg.set("midias_baixar", "automatico")
+    nova(g, msg("S1", conversa="status:5551@s.whatsapp.net"), silenciosa=True)
+    time.sleep(0.2)
+    assert g.f.chamadas == []
+    nova(g, msg("S2"), conversa=m.Conversa("c1", "x", "Status de Ana", "w",
+                                           "status"))
+    time.sleep(0.2)
+    assert g.f.chamadas == []
+    nova(g, msg("F"))                                   # comum continua
+    assert fim(g.fila).mensagem_id == "F"
 
 
 def test_pedido_da_pessoa_assume_o_download_automatico(g):

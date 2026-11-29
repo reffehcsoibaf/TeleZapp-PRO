@@ -49,6 +49,24 @@ def _destinos_da_lista(tipo, titulo, nucleo):
     if hasattr(nucleo, "ROTULO_SO_QUANDO_MUDA"):
         itens.append(Destino("%s: %s" % (titulo, nucleo.ROTULO_SO_QUANDO_MUDA),
                              tipo, "so_muda", ajuda))
+    if hasattr(nucleo, "FLAGS"):
+        for t in getattr(nucleo, "TIPOS", ("privada",)):
+            rotulo = (nucleo.rotulo_tipo(t)
+                      if hasattr(nucleo, "rotulo_tipo") else t)
+            itens.append(Destino(
+                "%s: modelo — %s" % (titulo, rotulo), tipo, "modelo:%s" % t,
+                ajuda, "texto flag escrever personalizar modelo frase aviso "
+                       + rotulo.lower()))
+            itens.append(Destino(
+                "%s: inserir flag — %s" % (titulo, rotulo), tipo,
+                "inserir_flag:%s" % t, ajuda,
+                "flags disponíveis " + rotulo.lower()))
+            if hasattr(nucleo, "EXEMPLOS"):
+                itens.append(Destino(
+                    "%s: testar notificação — %s" % (titulo, rotulo), tipo,
+                    "testar:%s" % t, ajuda,
+                    "ouvir exemplo falso previa testar aviso "
+                    + rotulo.lower()))
     itens += [
         Destino("%s: mudar a ordem das informações" % titulo, tipo, "cima",
                 ajuda, "mover para cima baixo"),
@@ -109,6 +127,19 @@ def _destinos_do_codigo():
             for r in ("Código atual", "Novo código", "Repita o novo código")]
 
 
+def aviso_experimental(opcao):
+    """O texto da janela que aparece ao marcar uma caixa dos recursos
+    experimentais (so None se a opcao nao e experimental)."""
+    if opcao.categoria != config.CATEGORIA_EXPERIMENTAL:
+        return None
+    return ("%s é um recurso experimental.\n\nAinda não sabemos se ele vai "
+            "funcionar bem em todos os computadores e contas. Ele pode "
+            "mudar ou sair do TeleZapp PRO nas próximas versões se o "
+            "desempenho não for satisfatório.\n\nSe tiver problemas, "
+            "desmarque esta caixa e conte pelo Feedback."
+            % opcao.rotulo)
+
+
 def categorias():
     """Categorias na ordem em que as opcoes aparecem em config.OPCOES."""
     vistas = []
@@ -121,8 +152,8 @@ def categorias():
         vistas.append("Atalhos")    # tela propria: funcoes e teclas
     # no fim da lista, nesta ordem: "Privacidade" (que consulta a conta),
     # "Avancado" (quase ninguem precisa) e "Atualizacoes"
-    fim = {"Sistema": 1, "Privacidade": 2, "Avançado": 3,
-           "Atualizações": 4}
+    fim = {config.CATEGORIA_EXPERIMENTAL: 1, "Sistema": 2,
+           "Privacidade": 3, "Avançado": 4, "Atualizações": 5}
     return sorted(vistas, key=lambda c: fim.get(c, 0))
 
 
@@ -144,6 +175,7 @@ class ModeloConfiguracoes:
         self.ia_chaves = {}
         self.ia_modelos = {}
         self.ia_ordens = {}       # tarefa -> provedores ligados, em ordem
+        self.ia_url = None        # endereco do provedor personalizado (novo)
         self.sons = EstadoDeSons(cfg)    # pacote, eventos e arquivos de som
         self.registro = None      # nucleo.atalhos.Registro, dado pela janela
         self.atalhos_pendentes = None    # personalizados ainda nao aplicados
@@ -384,6 +416,20 @@ class ModeloConfiguracoes:
         else:
             self.ia_modelos[provedor] = modelo.strip()
 
+    def ia_url_atual(self):
+        """O endereco do provedor personalizado, com o que ainda nao foi
+        aplicado."""
+        if self.ia_url is not None:
+            return self.ia_url
+        return self.cfg.get("ia_url_personalizada") or ""
+
+    def ia_definir_url(self, url):
+        url = (url or "").strip()
+        if url == (self.cfg.get("ia_url_personalizada") or ""):
+            self.ia_url = None
+        else:
+            self.ia_url = url
+
     def ia_ordem(self, tarefa):
         """Provedores ligados para a tarefa, na ordem de tentativa."""
         if tarefa in self.ia_ordens:
@@ -399,9 +445,9 @@ class ModeloConfiguracoes:
 
     def ia_mudancas(self):
         """{'chaves', 'modelos', 'ordem'} do que mudou, ou None."""
-        if not self.ia_chaves and not self.ia_modelos and not self.ia_ordens:
+        if not self.ia_chaves and not self.ia_modelos and not self.ia_ordens                 and self.ia_url is None:
             return None
-        return {"chaves": dict(self.ia_chaves),
+        return {"url": self.ia_url, "chaves": dict(self.ia_chaves),
                 "modelos": dict(self.ia_modelos),
                 "ordem": {t: list(v) for t, v in self.ia_ordens.items()}}
 
@@ -418,6 +464,10 @@ class ModeloConfiguracoes:
         if busca.strip():
             return self.registro.buscar(busca, pers)
         return self.registro.todos(pers)
+
+    def atalhos_categorias(self):
+        """Categorias das funcoes, para a caixa de filtro da tela de Atalhos."""
+        return self.registro.categorias() if self.registro is not None else []
 
     def atalho_de(self, chave):
         return self.registro.efetivo(chave, self.atalhos_em_uso())
@@ -535,6 +585,7 @@ class ModeloConfiguracoes:
         self.lista_msg_pendente = None
         ia = self.ia_mudancas()
         self.ia_chaves, self.ia_modelos, self.ia_ordens = {}, {}, {}
+        self.ia_url = None
         acao = self.acao_codigo() if not self.erro_codigo() else None
         priv = self.priv_mudancas()
         sons = self.sons.aplicar() if self.sons.mudou() else None

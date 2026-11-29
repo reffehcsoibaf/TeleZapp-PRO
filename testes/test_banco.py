@@ -31,6 +31,22 @@ def test_agenda_de_contatos(tmp_path):
     assert b.contatos("w1") == []
 
 
+def test_contato_removido_nao_volta_ao_trazer_os_da_conta(tmp_path):
+    """27/11: contatos apagados voltavam ao reabrir o TeleZapp."""
+    from telezapp.armazenamento.banco import Banco
+    from telezapp.nucleo import trazer_contatos as tc
+    b = Banco(str(tmp_path / "r.db"))
+    da_conta = [("1", "Ana", "+55"), ("2", "Caio", "+56")]
+    assert tc.salvar(b, "w1", da_conta) == 2
+    b.remover_contato("w1", "1")
+    assert tc.salvar(b, "w1", da_conta) == 0      # reabrir: Ana nao volta
+    assert [c[1] for c in b.contatos("w1")] == ["2"]
+    b.salvar_contato("w1", "1", "Ana")             # a pessoa a adicionou de novo
+    assert b.contatos_removidos("w1") == set()
+    b.apagar_conta("w1")
+    assert b.contatos_removidos("w1") == set()
+
+
 def test_conversa_trancada_e_arquivada_vao_e_voltam_do_banco(tmp_path):
     from telezapp.armazenamento.banco import Banco
     from telezapp.nucleo import modelos as m
@@ -208,3 +224,26 @@ def test_nome_do_remetente_usa_indice(tmp_path):
         "ORDER BY data DESC LIMIT 1", ("c", "r")).fetchall()
     assert any("mensagens_por_remetente" in linha[3] for linha in plano)
     b.fechar()
+def test_avisos_de_membros_so_do_grupo_so_do_tipo_e_so_dos_dias_pedidos(
+        tmp_path):
+    import time
+    from telezapp.armazenamento.banco import Banco
+    from telezapp.nucleo import modelos as m
+    b = Banco(str(tmp_path / "b.db"))
+    agora = time.time()
+    dia = 86400
+    b.salvar_mensagens([
+        m.Mensagem("t1", "g1", "a1-e", data=agora - 70 * dia,
+                   tipo=m.AVISO_MEMBROS, texto="Ana entrou no grupo."),
+        m.Mensagem("t1", "g1", "a2-e", data=agora - 30 * dia,
+                   tipo=m.AVISO_MEMBROS, texto="Bia entrou no grupo."),
+        m.Mensagem("t1", "g1", "a3-s", data=agora - 1 * dia,
+                   tipo=m.AVISO_MEMBROS, texto="Bia saiu do grupo."),
+        m.Mensagem("t1", "g1", "5", data=agora - 1 * dia, texto="oi"),
+        m.Mensagem("t1", "g2", "a4-e", data=agora - 1 * dia,
+                   tipo=m.AVISO_MEMBROS, texto="Caio entrou no grupo."),
+    ])
+    achados = b.avisos_de_membros("t1", "g1", agora - 60 * dia)
+    assert [x.texto for x in achados] == ["Bia saiu do grupo.",
+                                          "Bia entrou no grupo."]
+    assert b.avisos_de_membros("t1", "g3", agora - 60 * dia) == []

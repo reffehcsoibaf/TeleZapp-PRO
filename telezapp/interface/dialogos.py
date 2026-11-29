@@ -6,12 +6,14 @@ Cada campo tem um rotulo (StaticText antes do controle, que o NVDA le ao
 focar) e o mesmo texto como nome do controle. Erros aparecem numa caixa de
 mensagem do Windows antes de pedir de novo, que o NVDA le sozinho.
 """
+import os
 import time
 
 import wx
 
 from telezapp.acessibilidade.fala import bipe
-from telezapp.midia.gravador import ErroGravacao
+from telezapp.midia.gravador import (LONGA_PARA_CODIFICAR_NA_HORA,
+                                     ErroGravacao, parar_em_segundo_plano)
 from telezapp.midia.reprodutor import (FormatoNaoSuportado, Reprodutor,
                                        formatar_tempo)
 from telezapp.provedores.base import PEDIR_CODIGO, PEDIR_SENHA, PEDIR_TELEFONE
@@ -124,12 +126,87 @@ PELO_TELEZAPP = "telezapp"       # abrir_link: nao foi para o navegador
 
 def abrir_link(url):
     """Abre pelo TeleZapp PRO, se for um link que ele sabe abrir; senao, no
-    navegador padrao, so enderecos http e https."""
+    navegador interno (WebView2) ou, sem ele, no navegador padrao do
+    Windows. So enderecos http e https."""
     if abrir_por_dentro is not None and abrir_por_dentro(url):
         return PELO_TELEZAPP
     if not url.lower().startswith(("http://", "https://")):
         return False
+    from telezapp import config
+    from telezapp.nucleo import navegadores
+    cfg = config.cfg_ativa()
+    modo = cfg.get("abrir_links_em") if cfg is not None else "interno"
+    destino = ("interno", None)
+    if modo == "padrao":
+        destino = ("padrao", None)
+    elif modo == "escolhido":
+        exe = cfg.get("abrir_links_navegador")
+        if exe and os.path.isfile(exe):
+            destino = ("exe", exe)
+    elif modo == "perguntar":
+        destino = _perguntar_destino(cfg)
+        if destino is None:
+            return PELO_TELEZAPP       # desistiu: nao ha o que avisar
+    if destino[0] == "exe":
+        if navegadores.abrir(destino[1], url):
+            return True
+        destino = ("padrao", None)
+    if destino[0] == "interno":
+        from telezapp.interface import navegador
+        if navegador.disponivel():
+            navegador.JanelaNavegador(None, url)
+            return PELO_TELEZAPP
     return wx.LaunchDefaultBrowser(url)
+
+
+def _perguntar_destino(cfg):
+    """Lista por onde abrir o link. Devolve ("interno"|"padrao", None),
+    ("exe", caminho) ou None se a pessoa desistiu."""
+    from telezapp.nucleo import navegadores
+    opcoes = [("Navegador interno do TeleZapp PRO", ("interno", None)),
+              ("Navegador padrão do Windows", ("padrao", None))]
+    for nome, exe in navegadores.listar():
+        opcoes.append((nome, ("exe", exe)))
+    dlg = wx.Dialog(wx.GetActiveWindow(), title="Abrir link",
+                    style=wx.DEFAULT_DIALOG_STYLE)
+    rot = wx.StaticText(dlg, label="Abrir o link em:")
+    lista = wx.ListBox(dlg, choices=[o[0] for o in opcoes],
+                       name="Abrir o link em")
+    lista.SetSelection(0)
+    lembrar = wx.CheckBox(
+        dlg, label="&Lembrar desta escolha e não perguntar mais")
+    ok = wx.Button(dlg, wx.ID_OK, "&Abrir")
+    ok.SetDefault()
+    cancelar = wx.Button(dlg, wx.ID_CANCEL, "&Cancelar")
+    lay = wx.BoxSizer(wx.VERTICAL)
+    lay.Add(rot, 0, wx.ALL, 8)
+    lay.Add(lista, 1, wx.EXPAND | wx.LEFT | wx.RIGHT, 8)
+    lay.Add(lembrar, 0, wx.ALL, 8)
+    botoes = wx.BoxSizer(wx.HORIZONTAL)
+    botoes.Add(ok, 0, wx.RIGHT, 6)
+    botoes.Add(cancelar)
+    lay.Add(botoes, 0, wx.ALL | wx.ALIGN_RIGHT, 8)
+    dlg.SetSizerAndFit(lay)
+    dlg.SetMinSize((360, 260))
+    dlg.SetSize((400, 300))
+    lista.Bind(wx.EVT_LISTBOX_DCLICK, lambda e: dlg.EndModal(wx.ID_OK))
+    lista.SetFocus()
+    try:
+        if dlg.ShowModal() != wx.ID_OK:
+            return None
+        i = lista.GetSelection()
+        if i == wx.NOT_FOUND:
+            return None
+        destino = opcoes[i][1]
+        if lembrar.GetValue():
+            if destino[0] == "exe":
+                cfg.set("abrir_links_navegador", destino[1])
+                cfg.set("abrir_links_em", "escolhido")
+            else:
+                cfg.set("abrir_links_em", destino[0])
+        return destino
+    finally:
+        dlg.Destroy()
 
 
 def rotulo_mencao(men):
@@ -255,7 +332,8 @@ def mostrar_texto(pai, titulo, texto, rotulo, links=(), botoes=(),
 
 
 def gravar_voz(pai, nova_gravacao, titulo, instrucao, fala,
-               microfone=None, ao_terminar=None, ocultar=None):
+               microfone=None, ao_terminar=None, ocultar=None,
+               falar_preparando=True, ao_tempo=None):
     """Deixa gravar, pausar, ouvir e devolve a Gravacao que a pessoa quer
     enviar, ou None se ela descartar.
 
@@ -272,7 +350,12 @@ def gravar_voz(pai, nova_gravacao, titulo, instrucao, fala,
     `ao_terminar(gravacao_ou_None)`, ela abre sem travar o programa e volta
     na hora com a janela; o resultado chega por essa funcao. Nesse modo,
     `ocultar(dlg)` liga o botao "Ocultar a janela": a gravacao segue, e a
-    pessoa usa o TeleZapp PRO ate trazer a janela de volta."""
+    pessoa usa o TeleZapp PRO ate trazer a janela de volta. `falar_preparando`
+    (ligado por padrao) controla o aviso falado "Preparando..." quando a
+    conversao de uma gravacao longa roda em segundo plano; desligado, a janela
+    entra nessa fase em silencio. `ao_tempo((segundos, pausada) ou None)`
+    avisa a janela principal do tempo da gravacao (None quando ela para), para
+    ela mostrar o tempo no titulo enquanto esta janela fica oculta."""
     dlg = wx.Dialog(pai, title=titulo, style=wx.DEFAULT_DIALOG_STYLE)
     explicacao = wx.StaticText(dlg, label=instrucao)
     explicacao.Wrap(420)
@@ -307,11 +390,38 @@ def gravar_voz(pai, nova_gravacao, titulo, instrucao, fala,
     dlg.SetEscapeId(b_descartar.GetId())
     temporizador = wx.Timer(dlg)
     est = {"gravador": None, "gravacao": None, "player": None,
-           "fase": "inicio", "feito": False}
+           "fase": "inicio", "feito": False, "fechado": False}
+
+    def tempo_de_gravacao():
+        """(segundos, pausada) agora, ou None se nada esta gravando."""
+        g = est["gravador"]
+        if g is None or est["fase"] not in ("gravando", "pausada"):
+            return None
+        return g.decorrido, est["fase"] == "pausada"
+    dlg.tempo_de_gravacao = tempo_de_gravacao
+
+    def atualizar_titulo(original=False):
+        """Mostra o tempo no titulo da janela de gravacao e avisa a janela
+        principal, que acrescenta o tempo ao titulo dela quando esta oculta."""
+        g = est["gravador"]
+        if not original and est["fase"] in ("gravando", "pausada") and \
+                g is not None:
+            segundos = int(g.decorrido)
+            pausada = est["fase"] == "pausada"
+            dlg.SetTitle("%s - %d segundos" % (
+                "Pausado" if pausada else "Gravando", segundos))
+            tempo = (segundos, pausada)
+        else:
+            dlg.SetTitle(titulo)
+            tempo = None
+        if ao_tempo is not None:
+            ao_tempo(tempo)
 
     def encerrar(ok):
         """Termina: no modo modal fecha o dialogo; sem travar, limpa, fecha e
         entrega o resultado a `ao_terminar`."""
+        est["fechado"] = True
+        atualizar_titulo(True)
         if ao_terminar is None:
             dlg.EndModal(wx.ID_OK if ok else wx.ID_CANCEL)
             return
@@ -328,7 +438,8 @@ def gravar_voz(pai, nova_gravacao, titulo, instrucao, fala,
         ao_terminar(resultado)
 
     def mostrar(fase):
-        """fase: inicio, gravando, pausada ou pronta."""
+        """fase: inicio, gravando, pausada, preparando (convertendo uma
+        gravacao longa) ou pronta."""
         est["fase"] = fase
         ativa = fase in ("gravando", "pausada")
         b_gravar.Show(fase == "inicio")
@@ -340,9 +451,11 @@ def gravar_voz(pai, nova_gravacao, titulo, instrucao, fala,
         dlg.Layout()
         dlg.Fit()
         foco = {"inicio": b_gravar, "gravando": b_parar,
-                "pausada": b_pausar, "pronta": b_enviar}[fase]
+                "pausada": b_pausar, "pronta": b_enviar,
+                "preparando": b_descartar}[fase]
         foco.SetFocus()
-        foco.SetDefault()
+        if fase != "preparando":        # Enter nao pode descartar sem querer
+            foco.SetDefault()
 
     def fechar_player():
         p, est["player"] = est["player"], None
@@ -391,6 +504,7 @@ def gravar_voz(pai, nova_gravacao, titulo, instrucao, fala,
                 g.microfone_ligado = c_microfone.GetValue()
         situacao.SetLabel("Gravando: 0:00")
         mostrar("gravando")
+        atualizar_titulo()
         fala.falar("Gravando." + aviso_mic, interromper=True)
         temporizador.Start(500)
         return True
@@ -404,11 +518,13 @@ def gravar_voz(pai, nova_gravacao, titulo, instrucao, fala,
             texto = "Pausado em %s." % formatar_tempo(g.decorrido)
             situacao.SetLabel(texto)
             mostrar("pausada")
+            atualizar_titulo()
             fala.falar(texto, interromper=True)
         elif est["fase"] == "pausada":
             g.continuar()
             situacao.SetLabel("Gravando: %s" % formatar_tempo(g.decorrido))
             mostrar("gravando")
+            atualizar_titulo()
             fala.falar("Gravando.", interromper=True)
 
     def parar(_e=None):
@@ -416,15 +532,49 @@ def gravar_voz(pai, nova_gravacao, titulo, instrucao, fala,
         if est["fase"] not in ("gravando", "pausada") or g is None:
             return
         temporizador.Stop()
-        try:
-            est["gravacao"] = g.parar()
-        except ErroGravacao as e:
-            est["gravador"] = None
-            bipe("erro")
-            wx.MessageBox(str(e), titulo, wx.OK | wx.ICON_WARNING, dlg)
-            encerrar(False)
+        atualizar_titulo(True)
+        if g.decorrido < LONGA_PARA_CODIFICAR_NA_HORA:
+            try:
+                est["gravacao"] = g.parar()
+            except ErroGravacao as e:
+                est["gravador"] = None
+                bipe("erro")
+                wx.MessageBox(str(e), titulo, wx.OK | wx.ICON_WARNING, dlg)
+                encerrar(False)
+                return
+            gravacao_pronta(g)
             return
+        # gravacao longa: a conversao para Ogg/Opus leva alguns segundos e
+        # roda em segundo plano, com a janela livre
         bipe("gravacao_parada")
+        texto = "Preparando a gravação de %s..." % formatar_tempo(g.decorrido)
+        situacao.SetLabel(texto)
+        mostrar("preparando")
+        if falar_preparando:
+            fala.falar(texto, interromper=True)
+
+        def depois(gravacao, erro):
+            if est["fechado"]:           # descartada enquanto convertia
+                if gravacao is not None:
+                    try:
+                        os.remove(gravacao.caminho)
+                    except OSError:
+                        pass
+                return
+            if erro is not None:
+                est["gravador"] = None
+                bipe("erro")
+                wx.MessageBox(str(erro), titulo, wx.OK | wx.ICON_WARNING, dlg)
+                encerrar(False)
+                return
+            est["gravacao"] = gravacao
+            gravacao_pronta(g, com_bipe=False)
+        parar_em_segundo_plano(g, depois)
+
+    def gravacao_pronta(g, com_bipe=True):
+        atualizar_titulo(True)
+        if com_bipe:
+            bipe("gravacao_parada")
         r = est["gravacao"]
         texto = "Gravação pronta: %s." % formatar_tempo(r.segundos)
         if r.silenciosa:
@@ -439,6 +589,7 @@ def gravar_voz(pai, nova_gravacao, titulo, instrucao, fala,
     def quando_o_tempo_passa(_e=None):
         g = est["gravador"]
         if est["fase"] in ("gravando", "pausada") and g is not None:
+            atualizar_titulo()
             if not g.gravando:
                 parar()        # chegou ao limite de tempo
             elif est["fase"] == "gravando":
@@ -751,6 +902,40 @@ def documento_baixado(pai, nome, ver_na_pasta, salvar):
         dlg.Destroy()
 
 
+def perguntar_uso(pai, texto, ver):
+    """A pergunta sobre compartilhar informacoes de uso. Devolve "sim"
+    (Compartilhar), "nao" (Nao compartilhar: nao pergunta mais) ou "depois"
+    (Esc ou fechar: volta a perguntar numa versao futura). `ver()` abre o
+    texto exato que seria enviado, por cima desta janela."""
+    dlg = wx.Dialog(pai, title="Compartilhar informações de uso?",
+                    size=(640, 460),
+                    style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
+    rot = wx.StaticText(dlg, label="Sobre o compartilhamento de uso")
+    caixa = wx.TextCtrl(dlg, value=texto, name="Sobre o compartilhamento "
+                        "de uso", style=wx.TE_MULTILINE | wx.TE_READONLY)
+    b_sim = wx.Button(dlg, wx.ID_ANY, "&Compartilhar")
+    b_ver = wx.Button(dlg, wx.ID_ANY, "&Ver o que seria enviado")
+    b_nao = wx.Button(dlg, wx.ID_ANY, "&Não compartilhar")
+    b_sim.Bind(wx.EVT_BUTTON, lambda e: dlg.EndModal(wx.ID_YES))
+    b_nao.Bind(wx.EVT_BUTTON, lambda e: dlg.EndModal(wx.ID_NO))
+    b_ver.Bind(wx.EVT_BUTTON, lambda e: ver())
+    linha = wx.BoxSizer(wx.HORIZONTAL)
+    for b in (b_sim, b_ver, b_nao):
+        linha.Add(b, 0, wx.RIGHT, 8)
+    lay = wx.BoxSizer(wx.VERTICAL)
+    lay.Add(rot, 0, wx.ALL, 8)
+    lay.Add(caixa, 1, wx.EXPAND | wx.LEFT | wx.RIGHT, 8)
+    lay.Add(linha, 0, wx.ALL | wx.ALIGN_RIGHT, 8)
+    dlg.SetSizer(lay)
+    dlg.SetEscapeId(wx.ID_CANCEL)
+    caixa.SetFocus()
+    try:
+        r = dlg.ShowModal()
+    finally:
+        dlg.Destroy()
+    return {wx.ID_YES: "sim", wx.ID_NO: "nao"}.get(r, "depois")
+
+
 def mostrar_mensagem(pai, titulo, texto, copiar):
     """O texto de uma mensagem, somente leitura, com os botoes Copiar texto
     e Fechar (Esc tambem fecha). `copiar(texto)` copia e avisa a pessoa."""
@@ -1032,6 +1217,8 @@ class DialogoPareamento(wx.Dialog):
         self.reiniciar = reiniciar or (lambda: None)
         self.codigo_gerado = False   # um codigo ja foi pedido nesta conexao
         self.falhas = 0
+        self.reconexoes = 0    # vezes que a conexao refeita por falta dela
+        self.renovacoes = 0    # vezes que o QR venceu e veio outro
         self.qr_atual = ""
         self.tela_cheia = None
         self.janela_codigo = None
@@ -1163,6 +1350,14 @@ class DialogoPareamento(wx.Dialog):
             self.janela_codigo.Destroy()
             self.janela_codigo = None
 
+    def retomar_codigo(self):
+        """O pedido do codigo sai de novo sozinho (a conexao foi refeita):
+        a janela volta ao estado de quem acabou de apertar Gerar codigo."""
+        self.codigo_gerado = True
+        self.botao_gerar.Disable()
+        self.codigo.SetValue("Gerando o código...")
+        self.falar("Conexão refeita. Gerando o código.")
+
     def _gerar(self):
         from telezapp.nucleo.modelos import normalizar_telefone
         numero = normalizar_telefone(self.telefone.GetValue())
@@ -1281,6 +1476,45 @@ class DialogoAvisoDeChamada(wx.Dialog):
     def _conversar(self):
         self.Close()
         self.ao_conversar()
+
+
+class DialogoChamadaEmEspera(wx.Dialog):
+    """Chegou uma segunda chamada com outra em andamento (recurso
+    experimental): janela sem bloqueio com os botoes Encerrar e aceitar e
+    Recusar. O texto muda se a chamada acaba com a janela aberta."""
+
+    def __init__(self, pai, texto, ao_aceitar, ao_recusar):
+        super().__init__(pai, title="Segunda chamada")
+        lay = wx.BoxSizer(wx.VERTICAL)
+        self.aviso = wx.StaticText(self, label=texto)
+        self.aviso.Wrap(420)
+        lay.Add(self.aviso, 0, wx.ALL, 12)
+        linha = wx.BoxSizer(wx.HORIZONTAL)
+        self.aceitar = wx.Button(self, wx.ID_ANY, "&Encerrar e aceitar")
+        self.recusar = wx.Button(self, wx.ID_ANY, "&Recusar")
+        self.fechar = wx.Button(self, wx.ID_CANCEL, "&Fechar")
+        self.recusar.SetDefault()
+        linha.Add(self.aceitar, 0, wx.RIGHT, 8)
+        linha.Add(self.recusar, 0, wx.RIGHT, 8)
+        linha.Add(self.fechar, 0)
+        lay.Add(linha, 0, wx.ALL | wx.ALIGN_RIGHT, 12)
+        self.SetSizerAndFit(lay)
+        self.SetEscapeId(wx.ID_CANCEL)
+        self.aceitar.Bind(wx.EVT_BUTTON, lambda e: ao_aceitar())
+        self.recusar.Bind(wx.EVT_BUTTON, lambda e: ao_recusar())
+        self.fechar.Bind(wx.EVT_BUTTON, lambda e: self.Close())
+        self.CentreOnParent()
+        self.recusar.SetFocus()
+
+    def atualizar(self, texto, acabou=False):
+        """Muda o texto; se a chamada acabou, so resta Fechar."""
+        self.aviso.SetLabel(texto)
+        self.aviso.Wrap(420)
+        if acabou:
+            self.aceitar.Enable(False)
+            self.recusar.Enable(False)
+            self.fechar.SetFocus()
+        self.Fit()
 
 
 def confirmacao_desligada(chave, cfg=None):

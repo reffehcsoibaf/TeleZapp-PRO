@@ -46,7 +46,9 @@ def tocar_se_no_limite(evt):
     try:
         if no_limite(evt.GetEventObject(), evt.GetKeyCode(),
                      evt.ShiftDown(), evt.ControlDown() or evt.AltDown()):
-            fala.bipe("limite_da_lista")
+            # comeco da lista (seta para cima): som espelhado, pende para a
+            # direita; fim da lista: como sempre, pende para a esquerda
+            fala.bipe("limite_da_lista", topo=evt.GetKeyCode() == wx.WXK_UP)
     except Exception:
         log.debug("som de limite de lista falhou", exc_info=True)
 

@@ -58,6 +58,8 @@ class Provedor(ABC):
     servico = ""
     # True quando o servico e a biblioteca de chamadas estao disponiveis
     suporta_chamadas = False
+    # chat de voz de grupo e live de canal (experimental): so o Telegram
+    suporta_chat_de_voz = False
 
     def __init__(self, conta, barramento, banco, pedir):
         self.conta = conta
@@ -88,9 +90,12 @@ class Provedor(ABC):
         """Busca as ultimas mensagens -> MensagensCarregadas."""
 
     @abstractmethod
-    def enviar_texto(self, conversa_id, texto, resposta_a="", mencoes=None):
+    def enviar_texto(self, conversa_id, texto, resposta_a="", mencoes=None,
+                     encaminhada=False):
         """Envia -> MensagemNova(enviada_daqui=True) ou EnvioFalhou.
-        `mencoes`: quem foi mencionado com @ (ver nucleo.mencoes)."""
+        `mencoes`: quem foi mencionado com @ (ver nucleo.mencoes).
+        `encaminhada`: vai com o rotulo de encaminhada, onde o servico tem
+        (WhatsApp; um reenvio comum no Telegram nao tem rotulo)."""
 
     @abstractmethod
     def marcar_como_lida(self, conversa_id):
@@ -153,7 +158,7 @@ class Provedor(ABC):
         (a marca de ouvida tambem aparece no celular)."""
 
     def enviar_arquivo(self, conversa_id, anexo, legenda="", resposta_a="",
-                       mencoes=None):
+                       mencoes=None, encaminhada=False):
         """Envia foto, video, audio, documento ou nota de voz (`anexo`, ver
         midia.envio), citando a mensagem `resposta_a` quando houver e com as
         `mencoes` (ver nucleo.mencoes) da legenda. Volta na hora; o upload
@@ -183,6 +188,15 @@ class Provedor(ABC):
 
     def silenciar_chamada(self, conversa_id, silenciar):
         """Silencia ou reativa o microfone durante a chamada."""
+        raise NotImplementedError
+
+    # Segunda chamada com outra em andamento (recurso experimental): a
+    # pessoa recusa a nova ou encerra a atual para atender a nova.
+    def recusar_chamada_em_espera(self, conversa_id):
+        raise NotImplementedError
+
+    def aceitar_chamada_em_espera(self, conversa_id, microfone="", saida="",
+                                  camera=None):
         raise NotImplementedError
 
     # Video nas chamadas: so o WhatsApp faz por enquanto.
@@ -283,6 +297,12 @@ class Provedor(ABC):
         de nao ter sido."""
         return "Não há mensagens mais antigas para buscar neste serviço."
 
+    def buscar_movimentacao(self, conversa_id, dias=60):
+        """Pede ao celular o historico do grupo ate `dias` dias atras para
+        achar quem entrou e saiu. "" se o pedido foi feito (o fim vem como
+        ev.Aviso) ou o motivo de nao ter sido."""
+        return "Este serviço não faz essa busca."
+
     def buscar_mensagens_que_faltam(self, conversa_id):
         """Pede ao celular as mensagens recentes da conversa que o TeleZapp PRO
         pode nao ter recebido. Devolve "" se o pedido foi enviado (a resposta
@@ -318,20 +338,27 @@ class Provedor(ABC):
     # (no celular), alem de apaga-la aqui
     APAGA_NA_CONTA = False
 
-    def apagar_conversa(self, conversa_id, ultima=None):
+    # True nos servicos em que apagar/limpar na conta pode, a pedido, tirar
+    # tambem de quem mais esta na conversa (nao so da propria conta)
+    APAGA_PARA_TODOS = False
+
+    def apagar_conversa(self, conversa_id, ultima=None, para_todos=False):
         """Apaga a conversa na conta do servico (no celular). `ultima`: a
-        mensagem mais nova que o TeleZapp PRO tem, ou None. Devolve True se o
-        servico foi avisado."""
+        mensagem mais nova que o TeleZapp PRO tem, ou None. `para_todos`: so nos
+        servicos com APAGA_PARA_TODOS. Devolve True se o servico foi
+        avisado."""
         return False
 
-    def limpar_conversa(self, conversa_id, ultima=None):
+    def limpar_conversa(self, conversa_id, ultima=None, para_todos=False):
         """Apaga as mensagens da conversa na conta, sem tirar a conversa da
-        lista. Devolve True se o servico foi avisado."""
+        lista. `para_todos`: so nos servicos com APAGA_PARA_TODOS. Devolve
+        True se o servico foi avisado."""
         return False
 
-    def apagar_varias_mensagens(self, itens):
+    def apagar_varias_mensagens(self, itens, avisar=True):
         """A limpeza apagou muitas: itens = [(conversa, id, minha, data,
-        remetente)], so para mim, em segundo plano. Devolve quantas aceitou."""
+        remetente)], so para mim, em segundo plano. Devolve quantas aceitou.
+        avisar=False: sem falar ao terminar (silenciados)."""
         return 0
 
     # True nos servicos em que o TeleZapp sabe tirar a conta de um grupo
@@ -452,6 +479,21 @@ class Provedor(ABC):
         """[(conversa_id, nome)] dos grupos em que a conta e administradora."""
         return []
 
+    def pastas(self):
+        """[(id, nome, {ids das conversas})] das pastas (Telegram) ou listas
+        (WhatsApp) da conta, na ordem do servico. So le o que ja esta na
+        memoria; sem rede."""
+        return []
+
+    def pode_editar_pastas(self):
+        """A conta deixa pôr e tirar uma conversa de uma pasta ou lista?"""
+        return False
+
+    def definir_pasta(self, conversa_id, pasta_id, incluir):
+        """Poe (incluir) ou tira a conversa da pasta. (ok, texto). Pode
+        esperar a rede."""
+        return False, "Esta conta não tem pastas."
+
     def grupos_da_conta(self):
         """[(conversa_id, nome)] de todos os grupos de que a conta participa,
         tenham ou nao conversa guardada aqui. Pode esperar a rede."""
@@ -531,6 +573,14 @@ class Provedor(ABC):
     # o servico guarda a mensagem e a envia na hora marcada (Telegram)
     PODE_AGENDAR = False
 
+    # o servico reencaminha a mensagem original, com o rotulo dele (Telegram)
+    PODE_ENCAMINHAR_ORIGINAL = False
+
+    def encaminhar_original(self, conversa_id, origem_conversa_id, msg_id):
+        """Encaminha a mensagem `msg_id` de `origem_conversa_id` (da mesma
+        conta) para `conversa_id`, pelo recurso do proprio servico."""
+        raise NotImplementedError
+
     def agendar_texto(self, conversa_id, texto, quando, resposta_a="",
                       mencoes=None):
         """Agenda um texto para `quando` (datetime local). Bloqueia; devolve
@@ -564,10 +614,16 @@ class Provedor(ABC):
 
     PODE_CRIAR_ENQUETE = False
 
+    # True no servico que cria enquete com quiz, prazo etc. (experimental)
+    PODE_ENQUETE_AVANCADA = False
+
     def criar_enquete(self, conversa_id, pergunta, opcoes, multipla,
-                      anonima=True):
+                      anonima=True, avancada=None):
         """Cria a enquete na conversa. Volta na hora; a mensagem criada chega
-        como ev.MensagemNova(enviada_daqui=True) ou o erro como ev.Aviso."""
+        como ev.MensagemNova(enviada_daqui=True) ou o erro como ev.Aviso.
+        `avancada` (so onde PODE_ENQUETE_AVANCADA): {"quiz": posicao da
+        resposta certa, "oculta": bool, "permite_adicionar": bool,
+        "encerra_em": segundos desde 1970}."""
 
     # True nos servicos em que da para votar numa enquete
     PODE_VOTAR = False

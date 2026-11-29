@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+﻿# SPDX-License-Identifier: GPL-3.0-or-later
 """Logica da janela principal com um wx simulado (testes/wx_falso.py)."""
 import os
 import sys
@@ -26,6 +26,7 @@ class ProvedorFalso:
 
     def __init__(self):
         self.pedidos = []
+        self.encaminhadas = []
         self.grupos = []
         self.erro_antigas = ""
 
@@ -51,15 +52,20 @@ class ProvedorFalso:
     def parar_presenca(self, cid):
         self.pedidos.append(("parar_presenca", cid))
 
-    def enviar_texto(self, cid, texto, resposta_a="", mencoes=None):
+    def enviar_texto(self, cid, texto, resposta_a="", mencoes=None,
+                     encaminhada=False):
         self.pedidos.append(("enviar", cid, texto, resposta_a))
         if mencoes:
             self.pedidos.append(("mencoes", cid, mencoes))
+        if encaminhada:
+            self.encaminhadas.append(cid)
 
     def enviar_arquivo(self, cid, anexo, legenda="", resposta_a="",
-                       mencoes=None):
+                       mencoes=None, encaminhada=False):
         self.pedidos.append(("arquivo", cid, anexo.tipo, anexo.nome,
                              legenda))
+        if encaminhada:
+            self.encaminhadas.append(cid)
         if resposta_a or mencoes:
             self.pedidos.append(("arquivo_com", cid, resposta_a, mencoes))
 
@@ -780,6 +786,62 @@ def test_enter_em_voz_toca_sem_janela_pausa_e_esc_para(jm_midia, monkeypatch):
     assert j.atual is None
 
 
+def test_esc_na_caixa_para_o_audio_primeiro_e_so_depois_sai(
+        jm_midia, monkeypatch):
+    j = jm_midia
+    j.cfg.set("esc_para_audio", "janela")
+    MotorFalso.criados = []
+    monkeypatch.setattr(jm, "Reprodutor", MotorFalso)
+    monkeypatch.setattr(jm.wx, "CallLater", lambda *a, **k: None,
+                        raising=False)
+    j.b.publicar(ev.MensagensCarregadas("t1", "10", [voz("5")]))
+    j.midias.prontas[("t1", "10", "5")] = "/p/5.ogg"
+    selecionar(j, "5")
+    j._char_hook(Tecla(wx_falso.WXK_RETURN))
+    motor = MotorFalso.criados[0]
+    j.caixa.SetFocus()
+    j._char_hook(Tecla(wx_falso.WXK_ESCAPE))     # para o audio, nao sai
+    assert motor.fechado and j.audio is None
+    assert wx_falso._foco[0] is j.caixa
+    j._char_hook(Tecla(wx_falso.WXK_ESCAPE))     # agora sai da caixa
+    assert wx_falso._foco[0] is not j.caixa
+
+
+def test_esc_so_na_lista_nao_para_o_audio_na_caixa(jm_midia, monkeypatch):
+    j = jm_midia
+    MotorFalso.criados = []
+    monkeypatch.setattr(jm, "Reprodutor", MotorFalso)
+    monkeypatch.setattr(jm.wx, "CallLater", lambda *a, **k: None,
+                        raising=False)
+    assert j.cfg.get("esc_para_audio") == "lista"      # de fabrica
+    j.b.publicar(ev.MensagensCarregadas("t1", "10", [voz("5")]))
+    j.midias.prontas[("t1", "10", "5")] = "/p/5.ogg"
+    selecionar(j, "5")
+    j._char_hook(Tecla(wx_falso.WXK_RETURN))
+    motor = MotorFalso.criados[0]
+    j.caixa.SetFocus()
+    j._char_hook(Tecla(wx_falso.WXK_ESCAPE))     # sai da caixa, som continua
+    assert not motor.fechado and j.audio is not None
+    assert wx_falso._foco[0] is not j.caixa
+
+
+def test_esc_com_a_opcao_desligada_nunca_para_o_audio(jm_midia, monkeypatch):
+    j = jm_midia
+    MotorFalso.criados = []
+    monkeypatch.setattr(jm, "Reprodutor", MotorFalso)
+    monkeypatch.setattr(jm.wx, "CallLater", lambda *a, **k: None,
+                        raising=False)
+    j.cfg.set("esc_para_audio", "nunca")
+    j.b.publicar(ev.MensagensCarregadas("t1", "10", [voz("5")]))
+    j.midias.prontas[("t1", "10", "5")] = "/p/5.ogg"
+    selecionar(j, "5")
+    j._char_hook(Tecla(wx_falso.WXK_RETURN))
+    motor = MotorFalso.criados[0]
+    j._char_hook(Tecla(wx_falso.WXK_ESCAPE))     # na lista: fecha a conversa
+    assert not motor.fechado
+    assert j.atual is None
+
+
 def test_audio_com_opcao_janela_abre_o_player(jm_midia, monkeypatch):
     j = jm_midia
     j.cfg.set("audio_janela", "janela")
@@ -1267,6 +1329,175 @@ def test_copiar_transcricao_ou_descricao_tem_slot_de_atalho(j, monkeypatch):
     assert copiados[-1] == ("um gato", "Descrição copiada.")
 
 
+def test_transcrever_ou_descrever_tem_slot_de_atalho(
+        j, monkeypatch, tmp_path):
+    chave = "transcrever_descrever"
+    assert chave in j.atalhos.acoes
+    assert j.atalhos.efetivo(chave) == ""
+    j._aplicar_opcao("atalhos", {chave: "Ctrl+Alt+Y"})
+    assert j.itens[chave].rotulo.endswith("\tCtrl+Alt+Y")
+
+    x, _ = _ia_pronta(j, monkeypatch, tmp_path)
+    j.lista_msgs.SetSelection(j.mapa.index("7"))
+    feitos = []
+    monkeypatch.setattr(j, "_ia_processar",
+                        lambda y: feitos.append(("processar", y.id)))
+    monkeypatch.setattr(j, "_ia_ver",
+                        lambda y: feitos.append(("ver", y.id)))
+    j._transcrever_descrever()
+    assert feitos == [("processar", "7")]
+    m.atualizar_extras(x, ia={"texto": "ola, tudo bem?", "genero": "audio"})
+    j._transcrever_descrever()
+    assert feitos[-1] == ("ver", "7")
+
+    monkeypatch.setattr(j, "_mensagem_selecionada", lambda: None)
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    j._transcrever_descrever()
+    assert "Nenhuma mensagem selecionada" in ditas[-1]
+
+
+def _preparar_fila_de_ia(j, monkeypatch, mensagens):
+    """Deixa as mensagens prontas para a fila, sem chamar provedor de verdade."""
+    _abrir_com_caixa(j)
+    j.b.publicar(ev.MensagensCarregadas("t1", "20", mensagens))
+    jm.wx.mensagens.clear()
+    monkeypatch.setattr(j, "_ia_tem_provedor", lambda g: True)
+    monkeypatch.setattr(j, "_externo_para", lambda g: None)
+    monkeypatch.setattr(j, "_consentir_midias", lambda ms: True)
+    monkeypatch.setattr(j, "_ia_resultado", lambda *a, **k: None)
+    j.fala.falar = lambda t, interromper=False: None
+
+
+def test_transcrever_em_fila_as_mensagens_marcadas(j, monkeypatch):
+    a, b = [m.Mensagem("t1", "20", i, tipo=m.VOZ, autor="Ana")
+            for i in ("6", "7")]
+    _preparar_fila_de_ia(j, monkeypatch, [a, b])
+    feitos = []
+
+    def processar(x):
+        feitos.append(x.id)
+        j._ia_ocupadas.add(x.chave)
+    monkeypatch.setattr(j, "_ia_processar", processar)
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    j.modo_msg, j.marc_msg = True, {a.id, b.id}
+    j.lista_msgs.SetFocus()
+
+    j._transcrever_descrever()
+    assert feitos == ["6"]   # a segunda espera a primeira acabar
+    assert not j.marc_msg and not j.modo_msg
+    assert "2 mensagens na fila" in ditas[0]
+
+    pronto = types.SimpleNamespace(texto="oi", provedor="p", modelo="q")
+    j._ia_pronto(a, "audio", pronto, None)
+    assert feitos == ["6", "7"]
+    assert j._fila_ia is not None
+    j._ia_pronto(b, "audio", pronto, None)
+    assert j._fila_ia is None
+    assert "2 de 2 processadas." in ditas[-1]
+    assert jm.wx.mensagens == ["2 de 2 processadas."]
+
+
+def test_fila_de_transcricao_falhas_geram_um_unico_aviso_no_fim(
+        j, monkeypatch):
+    a, b = [m.Mensagem("t1", "20", i, tipo=m.VOZ, autor="Ana")
+            for i in ("6", "7")]
+    _preparar_fila_de_ia(j, monkeypatch, [a, b])
+    feitos = []
+
+    def processar(x):
+        feitos.append(x.id)
+        j._ia_ocupadas.add(x.chave)
+    monkeypatch.setattr(j, "_ia_processar", processar)
+    j.modo_msg, j.marc_msg = True, {a.id, b.id}
+    j.lista_msgs.SetFocus()
+
+    j._transcrever_descrever()
+    j._ia_pronto(a, "audio", None, "falhou a primeira")
+    assert jm.wx.mensagens == []        # segue sem caixa modal no meio
+    assert feitos == ["6", "7"]
+    j._ia_pronto(b, "audio", None, "falhou a segunda")
+    assert j._fila_ia is None
+    assert jm.wx.mensagens == ["0 de 2 processadas; 2 falharam."]
+
+
+def test_fila_de_transcricao_pula_as_que_ja_tem_texto_e_sem_midia(
+        j, monkeypatch):
+    a, b = [m.Mensagem("t1", "20", i, tipo=m.VOZ, autor="Ana")
+            for i in ("6", "7")]
+    texto = msg("8", "oi", conversa="20")
+    _preparar_fila_de_ia(j, monkeypatch, [a, b, texto])
+    m.atualizar_extras(a, ia={"genero": "audio", "texto": "pronta"})
+    feitos = []
+
+    def processar(x):
+        feitos.append(x.id)
+        j._ia_ocupadas.add(x.chave)
+    monkeypatch.setattr(j, "_ia_processar", processar)
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    j.modo_msg, j.marc_msg = True, {a.id, b.id, texto.id}
+    j.lista_msgs.SetFocus()
+
+    j._transcrever_descrever()
+    assert feitos == ["7"]
+    assert "1 mensagem na fila" in ditas[0]
+    assert "1 mensagem já tinha texto" in ditas[0]
+    assert "1 mensagem sem mídia" in ditas[0]
+    j._ia_pronto(b, "audio", types.SimpleNamespace(
+        texto="oi", provedor="p", modelo="q"), None)
+
+
+def test_opcao_do_menu_de_selecao_transcreve_sem_exigir_foco(j, monkeypatch):
+    a, b = [m.Mensagem("t1", "20", i, tipo=m.VOZ, autor="Ana")
+            for i in ("6", "7")]
+    _preparar_fila_de_ia(j, monkeypatch, [a, b])
+    feitos = []
+
+    def processar(x):
+        feitos.append(x.id)
+        j._ia_ocupadas.add(x.chave)
+    monkeypatch.setattr(j, "_ia_processar", processar)
+    j.modo_msg, j.marc_msg = True, {a.id, b.id}
+    j.lista_conv.SetFocus()          # o popup tira o foco da lista de mensagens
+
+    opcoes = [o for o in j._opcoes_em_massa_msg()
+              if o[0].startswith("Transcrever")]
+    assert len(opcoes) == 1 and opcoes[0][0] == \
+        "Transcrever ou descrever 2 mensagens"
+    opcoes[0][1]()
+    assert feitos == ["6"]
+
+
+def test_fila_de_transcricao_segue_apos_download_com_erro(j, monkeypatch):
+    a, b = [m.Mensagem("t1", "20", i, tipo=m.VOZ, autor="Ana")
+            for i in ("6", "7")]
+    _preparar_fila_de_ia(j, monkeypatch, [a, b])
+    feitos = []
+
+    def processar(x):
+        feitos.append(x.id)
+        if len(feitos) == 1:
+            j._ia_pendentes[x.chave] = (x, False)
+        else:
+            j._ia_ocupadas.add(x.chave)
+    monkeypatch.setattr(j, "_ia_processar", processar)
+    j.modo_msg, j.marc_msg = True, {a.id, b.id}
+    j.lista_msgs.SetFocus()
+
+    j._transcrever_descrever()
+    assert feitos == ["6"]
+    j.b.publicar(ev.MidiaBaixada("t1", "20", "6", erro="sem rede"))
+    assert feitos == ["6", "7"]
+    assert j._fila_ia is not None
+    assert jm.wx.mensagens == []     # erro de download nao abre caixa pela fila
+    j._ia_pronto(b, "audio", types.SimpleNamespace(
+        texto="oi", provedor="p", modelo="q"), None)
+    assert j._fila_ia is None
+    assert jm.wx.mensagens == ["1 de 2 processadas; 1 falhou."]
+
+
 def test_detalhes_pedem_ao_provedor_o_nome_de_quem_recebeu(j, monkeypatch):
     j.lista_conv.SetSelection(0)
     j._char_hook(Tecla(wx_falso.WXK_RETURN))
@@ -1567,16 +1798,21 @@ def test_gravar_envia_nota_de_voz_sem_legenda(j, tmp_path, monkeypatch):
     vistos = {}
 
     def falso(pai, nova, titulo, instrucao, fala, microfone=None,
-              ao_terminar=None, ocultar=None):
+              ao_terminar=None, ocultar=None, falar_preparando=True,
+              ao_tempo=None):
         vistos["gravador"] = nova()
         vistos["microfone"] = microfone
         vistos["titulo"] = titulo
         vistos["ocultar"] = ocultar
+        vistos["falar_preparando"] = falar_preparando
+        vistos["ao_tempo"] = ao_tempo
         ao_terminar(Gravacao(str(ogg), 3.0, -6.0))
     monkeypatch.setattr(jm.dialogos, "gravar_voz", falso)
     j.caixa.SetValue("rascunho que fica")
     j._gravar(MICROFONE)
     assert vistos["gravador"].origem == MICROFONE
+    assert vistos["falar_preparando"] is True
+    assert callable(vistos["ao_tempo"])    # avisa o titulo da janela principal
     assert vistos["microfone"] is None      # sem caixa de microfone
     assert vistos["gravador"].pasta == config.pasta_temporaria()
     pedido = [p for p in j.contas.p.pedidos if p[0] == "arquivo"][-1]
@@ -1610,6 +1846,46 @@ def test_janela_do_som_respeita_a_opcao_do_microfone(j, monkeypatch):
     j.cfg.set("gravar_som_com_microfone", False)
     j._gravar(SOM_INTERNO)
     assert vistos == [False]
+
+
+def test_janela_de_gravacao_segue_a_opcao_de_falar_preparando(
+        j, monkeypatch):
+    from telezapp.midia.gravador import MICROFONE
+    _abrir_com_caixa(j)
+    vistos = []
+    monkeypatch.setattr(
+        jm.dialogos, "gravar_voz",
+        lambda pai, nova, *a, falar_preparando=True, **k:
+            vistos.append(falar_preparando))
+    j._gravar(MICROFONE)
+    j.cfg.set("falar_voz_preparando", False)
+    j._gravar(MICROFONE)
+    assert vistos == [True, False]
+
+
+def test_anuncio_de_voz_enviada_pode_ser_desligado(j, tmp_path):
+    from telezapp.midia import envio
+    _abrir_com_caixa(j)
+    arquivo = tmp_path / "voz.ogg"
+    arquivo.write_bytes(b"OggS" + b"x" * 170)
+    voz = envio.Anexo(str(arquivo), m.VOZ, "voz.ogg",
+                      "audio/ogg; codecs=opus", arquivo.stat().st_size,
+                      segundos=3)
+    foto = envio.Anexo(str(arquivo), m.FOTO, "foto.jpg", "image/jpeg", 10)
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+
+    j._enviar_anexo(voz)
+    assert any("Enviando mensagem de voz" in t for t in ditas)
+    ditas.clear()
+
+    j.cfg.set("falar_voz_enviada", False)
+    j._enviar_anexo(voz)
+    assert not [t for t in ditas if "Enviando mensagem de voz" in t]
+    ditas.clear()
+
+    j._enviar_anexo(foto)                 # outros anexos continuam falando
+    assert any("Enviando foto" in t for t in ditas)
 
 
 def test_midia_como_resposta_cita_a_mensagem(j, tmp_path):
@@ -1731,7 +2007,10 @@ class MotorComVelocidade:
         pass
 
 
-def test_mais_rapido_e_mais_lento_respeitam_o_passo(j):
+def test_mais_rapido_e_mais_lento_respeitam_o_passo(j, monkeypatch):
+    # a fala sai 150 ms depois (o JAWS corta a que sai junto do atalho de menu)
+    monkeypatch.setattr(jm.wx, "CallLater", lambda ms, f, *a: f(*a),
+                        raising=False)
     ditas = []
     j.fala.falar = lambda t, interromper=False: ditas.append(t)
     assert j._velocidade() == 1.0
@@ -1759,6 +2038,51 @@ def test_velocidade_vale_para_o_audio_que_esta_tocando(j):
     j._mudar_velocidade(-1)
     j._mudar_velocidade(-1)
     assert motor.velocidade == 0.75
+
+
+def test_volume_da_voz_muda_de_5_em_5_e_fica_guardado(j, monkeypatch):
+    monkeypatch.setattr(jm.wx, "CallLater", lambda ms, f, *a: f(*a),
+                        raising=False)
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+
+    class Motor:
+        volume = 1.0
+
+    motor = Motor()
+    j.audio = (("t1", "10", "9"), motor)
+    j.cfg.set("volume_reproducao", 30)
+    j._mudar_volume(+5)
+    assert j.cfg.get("volume_reproducao") == 35
+    assert motor.volume == 0.35 and ditas[-1] == "Volume 35%"
+    j._mudar_volume(-5)
+    assert j.cfg.get("volume_reproducao") == 30 and motor.volume == 0.3
+    j.cfg.set("volume_reproducao", 0)
+    j._mudar_volume(-5)
+    assert j.cfg.get("volume_reproducao") == 0 and ditas[-1] == "Volume 0%"
+    j.cfg.set("volume_reproducao", 100)
+    j._mudar_volume(+5)
+    assert j.cfg.get("volume_reproducao") == 100 and motor.volume == 1.0
+
+
+def test_voz_nova_toca_com_o_volume_guardado(jm_midia, monkeypatch):
+    MotorFalso.criados = []
+    monkeypatch.setattr(jm, "Reprodutor", MotorFalso)
+    monkeypatch.setattr(jm.wx, "CallLater", lambda *a, **k: None,
+                        raising=False)
+    j = jm_midia
+    j.cfg.set("volume_reproducao", 30)
+    j.b.publicar(ev.MensagensCarregadas("t1", "10", [voz("5")]))
+    j.midias.prontas[("t1", "10", "5")] = "/p/5.ogg"
+    selecionar(j, "5")
+    j._char_hook(Tecla(wx_falso.WXK_RETURN))
+    assert MotorFalso.criados[0].volume == 0.3
+
+
+def test_atalhos_de_volume_nao_tem_tecla_padrao(j):
+    for chave in ("volume_mais", "volume_menos"):
+        assert chave in j.itens
+        assert j.atalhos.efetivo(chave) == ""
 
 
 def test_trocar_o_passo_leva_a_velocidade_ao_valor_permitido(j, monkeypatch):
@@ -1883,6 +2207,42 @@ def test_chamada_recebida_abre_a_janela_toca_e_fala(chamadas):
     assert chamadas.falas[-1].startswith("Chamada de Ana")
     assert "toque" in chamadas.sons
     assert j.chamada is not None and j.chamada.entrante
+
+
+def test_sem_a_caixa_da_janela_o_toque_nao_abre_dialogo_e_diz_o_atalho(
+        chamadas):
+    j, ch = chamadas.j, chamadas.ch
+    j.cfg.set("chamada_janela_ao_tocar", False)
+    j.atalhos.definir_personalizados({"atender_global": "Ctrl+Alt+A"})
+    estado(j, ch.TOCANDO, entrante=True)
+    assert DialogoFalso.abertos == []              # nada rouba o foco
+    assert "toque" in chamadas.sons
+    assert chamadas.falas[-1].startswith("Ana está ligando para você.")
+    assert "Para atender" in chamadas.falas[-1]
+    assert "Enter atende" not in chamadas.falas[-1]
+    # chamada perdida sem janela: segue sem abrir nada
+    estado(j, ch.ENCERRADA, entrante=True, motivo=ch.PERDIDA)
+    assert DialogoFalso.abertos == []
+    # atendida (pelo atalho): a janela abre
+    estado(j, ch.TOCANDO, entrante=True, conversa="11")
+    estado(j, ch.CONECTANDO, entrante=True, conversa="11")
+    assert len(DialogoFalso.abertos) == 1
+
+
+def test_sem_atalho_de_atender_a_janela_abre_mesmo_desmarcada(chamadas):
+    j, ch = chamadas.j, chamadas.ch
+    j.cfg.set("chamada_janela_ao_tocar", False)
+    j.atalhos.definir_personalizados({})
+    estado(j, ch.TOCANDO, entrante=True)
+    assert len(DialogoFalso.abertos) == 1
+
+
+def test_chamada_feita_por_nos_abre_a_janela_mesmo_desmarcada(chamadas):
+    j, ch = chamadas.j, chamadas.ch
+    j.cfg.set("chamada_janela_ao_tocar", False)
+    j.atalhos.definir_personalizados({"atender_global": "Ctrl+Alt+A"})
+    estado(j, ch.CHAMANDO, entrante=False)
+    assert len(DialogoFalso.abertos) == 1
 
 
 def test_atender_pede_ao_provedor_com_os_dispositivos(chamadas):
@@ -2089,6 +2449,11 @@ def test_voz_tocada_passa_a_dizer_ouvida_na_lista_e_fica_guardada(
     durante = [t for t in j.lista_msgs.itens if "mensagem de voz" in t]
     assert "ouvida" not in durante[0] and j._texto_adiado
     j._ao_selecionar(None)                           # a selecao saiu
+    # com a lista ainda em foco nada e reescrito: no JAWS, SetString logo
+    # depois da seta fazia falar de novo a janela e a posicao do item
+    apos_seta = [t for t in j.lista_msgs.itens if "mensagem de voz" in t]
+    assert "ouvida" not in apos_seta[0] and j._texto_adiado
+    j._ao_sair_da_lista(None)                        # o foco saiu da lista
     depois = [t for t in j.lista_msgs.itens if "mensagem de voz" in t]
     assert "ouvida" in depois[0] and not j._texto_adiado
     guardada = j.banco.mensagem("t1", "10", "5")
@@ -2932,6 +3297,7 @@ def test_menu_unico_com_submenus_na_ordem_pedida(j):
         "Ir para a lista de conversas", "Ir para a lista de mensagens",
         "Ir para o campo editável", "Ir para o filtro de serviço ou conta",
         "Ir para o filtro de tipo de conversa",
+        "Ir para a caixa de pastas ou listas",
         "Ir para a mensagem respondida",
         "Próxima menção ou resposta a mim",
         "Menção ou resposta a mim anterior",
@@ -3320,10 +3686,12 @@ def test_salvar_conversa_avisa_que_esta_preparando(j, monkeypatch, tmp_path):
                         lambda ms, f: pendentes.append(f), raising=False)
 
     class Fio:
-        def __init__(self, target, daemon):
+        def __init__(self, target, daemon=None, args=()):
             self.target = target
 
         def start(self):
+            if getattr(self.target, "__module__", "") ==                     "telezapp.acessibilidade.fala":
+                return          # o som toca em thread propria: aqui, mudo
             threads.append(self.target)
     monkeypatch.setattr(jm.threading, "Thread", Fio)
     ditas = []
@@ -3438,6 +3806,83 @@ def test_grupo_limpar_conversa_apaga_mensagens_e_mantem_na_lista(j):
     assert chave in j.indice
 
 
+class _DlgFavoritas:
+    """wx.MessageDialog falso para _escolher_sobre_favoritas: resposta e
+    textos sao de classe, para o teste configurar antes de chamar."""
+    resposta = None
+    textos = []
+
+    def __init__(self, pai, texto, titulo, estilo):
+        _DlgFavoritas.textos.append(texto)
+
+    def SetYesNoCancelLabels(self, *a):
+        pass
+
+    def ShowModal(self):
+        return _DlgFavoritas.resposta
+
+    def Destroy(self):
+        pass
+
+
+def _com_dialogo_favoritas(monkeypatch, resposta):
+    _DlgFavoritas.resposta = resposta
+    _DlgFavoritas.textos = []
+    monkeypatch.setattr(jm.wx, "MessageDialog", _DlgFavoritas, raising=False)
+    return _DlgFavoritas
+
+
+def test_limpar_conversa_mantem_as_favoritas_escolhendo_manter(j, monkeypatch):
+    _abrir_com_caixa(j)
+    chave = ("t1", "20")
+    fav = m.Mensagem("t1", "20", "5", texto="oi", data=AGORA)
+    m.atualizar_extras(fav, favorita=True)
+    comum = m.Mensagem("t1", "20", "6", texto="tchau", data=AGORA)
+    j.banco.salvar_mensagens([fav, comum])
+    dlg = _com_dialogo_favoritas(monkeypatch, jm.wx.ID_YES)
+    j._limpar_conversa(j.indice[chave])
+    assert "mensagens favoritas" in dlg.textos[-1]
+    restantes = j.banco.mensagens("t1", "20")
+    assert [x.id for x in restantes] == ["5"]
+    assert chave in j.indice
+
+
+def test_limpar_conversa_escolhendo_apagar_tudo_leva_as_favoritas_junto(
+        j, monkeypatch):
+    _abrir_com_caixa(j)
+    chave = ("t1", "20")
+    fav = m.Mensagem("t1", "20", "5", texto="oi", data=AGORA)
+    m.atualizar_extras(fav, favorita=True)
+    j.banco.salvar_mensagens([fav])
+    _com_dialogo_favoritas(monkeypatch, jm.wx.ID_NO)
+    j._limpar_conversa(j.indice[chave])
+    assert j.banco.mensagens("t1", "20") == []
+
+
+def test_limpar_conversa_com_favorita_pergunta_mesmo_sem_pergunta_ligada(
+        j, monkeypatch):
+    _abrir_com_caixa(j)
+    chave = ("t1", "20")
+    fav = m.Mensagem("t1", "20", "5", texto="oi", data=AGORA)
+    m.atualizar_extras(fav, favorita=True)
+    j.banco.salvar_mensagens([fav])
+    j.cfg.set("confirmar_limpar_conversa", False)   # "sem pergunta" ligada
+    _com_dialogo_favoritas(monkeypatch, jm.wx.ID_CANCEL)
+    j._limpar_conversa(j.indice[chave])
+    assert [x.id for x in j.banco.mensagens("t1", "20")] == ["5"]  # desistiu
+
+
+def test_limpar_conversa_com_a_opcao_desligada_apaga_as_favoritas_tambem(j):
+    _abrir_com_caixa(j)
+    chave = ("t1", "20")
+    fav = m.Mensagem("t1", "20", "5", texto="oi", data=AGORA)
+    m.atualizar_extras(fav, favorita=True)
+    j.banco.salvar_mensagens([fav])
+    j.cfg.set("limpar_manter_favoritas", False)
+    j._limpar_conversa(j.indice[chave])
+    assert j.banco.mensagens("t1", "20") == []
+
+
 def test_limpar_conversa_zera_as_nao_lidas_na_lista_na_hora(j):
     _abrir_com_caixa(j)
     chave = ("t1", "20")
@@ -3486,12 +3931,64 @@ def test_limpar_conversa_escolhendo_celular_lembra_e_manda(j, monkeypatch):
     assert not j.banco.mensagens("t1", "20", 1)
 
 
+def test_apagar_conversa_com_favorita_pergunta_antes(j, monkeypatch):
+    chave = ("t1", "10")
+    fav = m.Mensagem("t1", "10", "5", texto="oi", data=AGORA)
+    m.atualizar_extras(fav, favorita=True)
+    j.banco.salvar_mensagens([fav])
+    dlg = _com_dialogo_favoritas(monkeypatch, jm.wx.ID_CANCEL)
+    j._apagar_conversa(j.indice[chave])
+    assert chave in j.indice            # desistiu no aviso de favoritas
+    assert "mensagens favoritas" in dlg.textos[-1]
+
+
+def test_apagar_conversa_escolhendo_manter_favoritas_vira_limpar(
+        j, monkeypatch):
+    chave = ("t1", "10")
+    fav = m.Mensagem("t1", "10", "5", texto="oi", data=AGORA)
+    m.atualizar_extras(fav, favorita=True)
+    comum = m.Mensagem("t1", "10", "6", texto="tchau", data=AGORA)
+    j.banco.salvar_mensagens([fav, comum])
+    _com_dialogo_favoritas(monkeypatch, jm.wx.ID_YES)
+    j._apagar_conversa(j.indice[chave])
+    assert chave in j.indice                   # nao apagou a conversa
+    assert [x.id for x in j.banco.mensagens("t1", "10")] == ["5"]
+
+
+def test_apagar_conversa_escolhendo_apagar_tudo(j, monkeypatch):
+    chave = ("t1", "10")
+    fav = m.Mensagem("t1", "10", "5", texto="oi", data=AGORA)
+    m.atualizar_extras(fav, favorita=True)
+    j.banco.salvar_mensagens([fav])
+    _com_dialogo_favoritas(monkeypatch, jm.wx.ID_NO)
+    wx_falso.resposta_messagebox[0] = wx_falso.YES    # confirma o apagar
+    j._apagar_conversa(j.indice[chave])
+    assert chave not in j.indice
+    wx_falso.resposta_messagebox[0] = wx_falso.NO
+
+
+def test_apagar_conversa_com_a_opcao_desligada_nao_pergunta(j, monkeypatch):
+    chave = ("t1", "10")
+    fav = m.Mensagem("t1", "10", "5", texto="oi", data=AGORA)
+    m.atualizar_extras(fav, favorita=True)
+    j.banco.salvar_mensagens([fav])
+    j.cfg.set("limpar_manter_favoritas", False)
+
+    def sem_dialogo(*a, **k):
+        raise AssertionError("nao devia perguntar com a opcao desligada")
+    monkeypatch.setattr(jm.wx, "MessageDialog", sem_dialogo, raising=False)
+    wx_falso.resposta_messagebox[0] = wx_falso.YES    # confirma o apagar
+    j._apagar_conversa(j.indice[chave])
+    assert chave not in j.indice
+    wx_falso.resposta_messagebox[0] = wx_falso.NO
+
+
 def test_grupo_apagar_pergunta_a_acao_e_encaminha(j, monkeypatch):
     conv = j.indice[("t1", "20")]
     conv.tipo = "grupo"
     chamadas = []
     j._limpar_conversa = lambda c: chamadas.append(("limpar", c.id))
-    j._sair_do_grupo = lambda c, p, ap, cel=False: chamadas.append(
+    j._sair_do_grupo = lambda c, p, ap, cel=False, pt=False: chamadas.append(
         ("sair", ap))
     for acao in ("limpar", "sair_apagar", None):
         monkeypatch.setattr(jm.dialogos, "escolher_acao_grupo",
@@ -3515,6 +4012,32 @@ def test_botao_de_contato_diz_iniciar_conversa_ou_que_nao_ha_conversa(j):
                        "Contato sem conversa possível: Cao, 11 2222-3333"]
 
 
+def test_botoes_nao_sao_refeitos_a_cada_mensagem_com_o_mesmo_conjunto(j):
+    # descer entre mensagens sem botoes nao mexe nos botoes nem no Layout
+    # (no JAWS, isso fazia falar de novo a janela e a posicao do item)
+    _abrir_com_caixa(j)
+    j._botoes_chave = None
+    j._atualizar_botoes()
+    layouts = []
+    j.painel.Layout = lambda *a, **k: layouts.append(1)
+    x = j._mensagem_selecionada()
+    for ident in ("a1", "a2", "a3"):
+        y = m.Mensagem("t1", "10", ident, texto="oi")
+        j._mensagem_selecionada = lambda y=y: y
+        j._atualizar_botoes()
+        assert j._msg_das_acoes is y          # as acoes seguem a mensagem
+    assert layouts == []
+    assert x is not None
+
+
+def test_linha_de_botoes_reserva_a_altura_com_ou_sem_botoes(j):
+    # da mensagem de voz (com botoes) para a seguinte (sem) a lista nao pode
+    # mudar de tamanho: o JAWS falava de novo a janela e a posicao do item
+    # (a altura em si so se mede com o wx de verdade: ver o roteiro em
+    # docs/decisoes.md; aqui, que a linha unica existe)
+    assert j.linha_botoes is not None
+
+
 def test_encaminhar_envia_para_as_conversas_escolhidas(j, monkeypatch):
     from telezapp.interface import encaminhar as je
     _abrir_com_caixa(j)
@@ -3536,6 +4059,7 @@ def test_encaminhar_envia_para_as_conversas_escolhidas(j, monkeypatch):
     monkeypatch.setattr(je, "DialogoEncaminhar", Dialogo)
     j._encaminhar()
     assert ("enviar", "10", "oi", "") in j.contas.p.pedidos
+    assert "10" in j.contas.p.encaminhadas
 
 
 def test_encaminhar_midia_nao_baixada_avisa_e_nao_abre_o_dialogo(
@@ -4454,7 +4978,9 @@ def test_transcricao_e_falada_inteira_manual_e_automatica(
 def test_aplicar_pacote_de_sons_troca_os_sons_dos_eventos(j):
     from telezapp.acessibilidade import fala
     from telezapp.nucleo import pacotes_de_som as pk
-    assert j.cfg.get("pacote_de_sons") == "padrao"
+    assert j.cfg.get("pacote_de_sons") == "diversos"   # padrao de fabrica
+    j._aplicar_opcao("sons_pacotes", {"ativo": "padrao", "desativados": {},
+                                      "erros": []})
     assert fala.acao_do_som("nova") == ("padrao", "")
     j._aplicar_opcao("sons_pacotes", {"ativo": "telezapp",
                                       "desativados": {"telezapp": ["erro"]},
@@ -5466,15 +5992,61 @@ def test_gravar_por_atalho_toca_o_som_de_gravando_e_o_de_parada(
 
 
 def test_slots_de_atalho_das_funcoes_novas(j):
-    for chave in ("gravar_pausa", "gravar_descartar", "abrir_atalhos",
+    for chave in ("gravar_pausa", "gravar_descartar", "gravar_tempo",
+                  "abrir_atalhos",
                   "enviar_msg", "ver_enquete", "nova_enquete",
                   "esconder_janela", "mostrar_janela", "ortografia",
                   "gravar_mic", "gravar_som"):
         assert chave in j.atalhos.acoes, chave
     # as novas nascem sem atalho, prontas para receber um
     assert j.atalhos.efetivo("gravar_pausa") == ""
+    assert j.atalhos.efetivo("gravar_tempo") == ""
     j._aplicar_opcao("atalhos", {"gravar_pausa": "Ctrl+Alt+P"})
     assert j.itens["gravar_pausa"].rotulo.endswith("	Ctrl+Alt+P")
+
+
+def test_atalho_de_tempo_sem_gravacao_avisa(j):
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    j._falar_tempo_da_gravacao()
+    assert ditas == ["Nenhuma gravação de áudio em andamento."]
+
+
+def test_atalho_de_tempo_da_gravacao_rapida(j, monkeypatch, tmp_path):
+    from telezapp.midia.gravador import MICROFONE
+    _preparar_gravacao_rapida(j, monkeypatch, tmp_path)
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    j._gravar_rapido(MICROFONE)
+    g = GravadorFalso.criados[0]
+    g.decorrido = 75.0
+    j._falar_tempo_da_gravacao()
+    assert ditas[-1] == "Gravando há 1:15."
+    g.pausado = True
+    j._falar_tempo_da_gravacao()
+    assert ditas[-1] == "Gravação pausada em 1:15."
+
+
+def test_atalho_de_tempo_da_gravacao_em_janela(j):
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+
+    class DlgFalso:
+        def tempo_de_gravacao(self):
+            return 42.0, False
+
+    j._dlg_gravacao = DlgFalso()
+    j._falar_tempo_da_gravacao()
+    assert ditas[-1] == "Gravando há 0:42."
+
+    class Fechada:
+        def tempo_de_gravacao(self):
+            raise RuntimeError("janela fechada")
+
+    j._dlg_gravacao = Fechada()
+    ditas.clear()
+    j._falar_tempo_da_gravacao()
+    assert ditas == ["Nenhuma gravação de áudio em andamento."]
 
 
 def test_pausar_e_descartar_a_gravacao_por_atalho(j, monkeypatch, tmp_path):
@@ -5802,7 +6374,7 @@ class _DialogoDeAtualizacao:
     abertas = 0
     escolha = "nao"
 
-    def __init__(self, pai, lanc, atual, pode, pasta):
+    def __init__(self, pai, lanc, atual, pode, pasta, fala=None):
         type(self).abertas += 1
         self.escolha = type(self).escolha
 
@@ -6797,6 +7369,15 @@ def test_comandos_do_robo_listam_e_enviam(j):
     assert enviados == ["/start"]
 
 
+def test_botao_de_formulario_abre_o_formulario(j):
+    x = msg("7", "Clique abaixo")
+    abertos = []
+    j._abrir_formulario = lambda m_, a, p: abertos.append(a["rotulo"])
+    acao = {"tipo": "formulario", "rotulo": "Iniciar atendimento", "id": "1"}
+    j._tocar_acao(x, acao)
+    assert abertos == ["Iniciar atendimento"]
+
+
 def test_botoes_de_robo_no_tocar_acao(j):
     x = msg("7", "menu")
     ditas, copiados = [], []
@@ -7256,6 +7837,70 @@ def test_gravando_voz_cala_aviso_de_mensagem_nova(j, monkeypatch):
     fim.minha = False
     j._ev_nova(ev.MensagemNova(fim, conv))
     assert sons and ditas       # voltou ao normal, sem repor o que passou
+
+
+def _silenciar_e_apagar(j, monkeypatch, resposta=True):
+    """Liga a opcao e responde a pergunta; pega o que iria ao celular."""
+    j.cfg.set("apagar_dos_silenciados", True)
+    monkeypatch.setattr(j, "_perguntar_apagar_silenciado",
+                        lambda x, nome: resposta)
+    celular = []
+    monkeypatch.setattr(j, "_apagar_silenciadas_na_conta",
+                        lambda prov, itens: celular.extend(itens))
+
+    class Fio:                       # sem thread: o teste ve o resultado
+        def __init__(self, target=None, args=(), **k):
+            self.f, self.a = target, args
+
+        def start(self):
+            self.f(*self.a)
+    monkeypatch.setattr(jm.threading, "Thread", Fio)
+    monkeypatch.setattr(j.contas, "servico", lambda c: "whatsapp",
+                        raising=False)
+    return celular
+
+
+def test_silenciar_com_apagar_tira_antigas_e_novas(j, monkeypatch):
+    ana, bia = _grupo_com_silenciado(j)
+    celular = _silenciar_e_apagar(j, monkeypatch)
+    j._silenciar_participante(ana)
+    j._apagar_antigas_do_silenciado("t1", "20", "Ana")
+    j.banco.mensagens_para_limpar  # leitura real do banco
+    restantes = [x.id for x in j.cache[("t1", "20")]]
+    assert "6" not in restantes and "7" in restantes
+    assert [x.id for x in j.banco.mensagens("t1", "20")].count("6") == 0
+    assert [i[1] for i in celular] == ["6"]
+    nova = msg("9", "calada", conversa="20")
+    nova.remetente, nova.minha = "ana@lid", False
+    j._fechar_conversa()
+    j._ev_nova(ev.MensagemNova(nova, j.indice[("t1", "20")]))
+    assert "9" not in [x.id for x in j.cache[("t1", "20")]]
+    assert [i[1] for i in celular] == ["6", "9"]
+
+
+def test_so_silenciar_nao_apaga(j, monkeypatch):
+    ana, _ = _grupo_com_silenciado(j)
+    celular = _silenciar_e_apagar(j, monkeypatch, resposta=False)
+    j._silenciar_participante(ana)
+    assert "6" in [x.id for x in j.cache[("t1", "20")]]
+    assert celular == []
+
+
+def test_cancelar_a_pergunta_nao_silencia(j, monkeypatch):
+    ana, _ = _grupo_com_silenciado(j)
+    _silenciar_e_apagar(j, monkeypatch, resposta=None)
+    j._silenciar_participante(ana)
+    assert not j.cfg.get("participantes_silenciados")
+
+
+def test_opcao_desligada_nova_de_silenciado_fica(j, monkeypatch):
+    ana, _ = _grupo_com_silenciado(j)
+    j._silenciar_participante(ana)
+    nova = msg("9", "calada", conversa="20")
+    nova.remetente, nova.minha = "ana@lid", False
+    j._fechar_conversa()
+    j._ev_nova(ev.MensagemNova(nova, j.indice[("t1", "20")]))
+    assert "9" in [x.id for x in j.cache[("t1", "20")]]
 
 
 def test_so_mensagem_de_outro_em_grupo_pode_silenciar(j):
@@ -7823,6 +8468,49 @@ def test_ocultar_e_mostrar_a_janela_oculta(j):
     assert chamada.visivel and j._ocultas_vivas() == []
 
 
+def test_titulo_da_janela_principal_com_gravacao_oculta(j):
+    """O tempo entra como extra: o nome da conversa/status fica intacto."""
+    class GravacaoOcultavel:
+        def __init__(self):
+            self.visivel = True
+
+        def IsShown(self):
+            return self.visivel
+
+        def Show(self, v=True):
+            self.visivel = v
+
+        def Hide(self):
+            self.visivel = False
+
+        def Raise(self):
+            pass
+
+        def SetFocus(self):
+            pass
+
+        def tempo_de_gravacao(self):
+            return 12.7, False
+
+    dlg = GravacaoOcultavel()
+    j._dlg_gravacao = dlg
+    j.atual = ("t1", "10")
+    j._atualizar_titulo()
+    assert j.GetTitle() == "TeleZapp PRO: Ana"
+
+    j._ao_tempo_da_gravacao((12.7, False))   # janela ainda na tela
+    assert j.GetTitle() == "TeleZapp PRO: Ana"
+    j._ocultar_janela(dlg, "Janela da gravação")
+    assert j.GetTitle() == "TeleZapp PRO: Ana - gravando 12 segundos"
+    j._ao_tempo_da_gravacao((13.9, True))
+    assert j.GetTitle() == "TeleZapp PRO: Ana - pausado 13 segundos"
+
+    j._reexibir(dlg)
+    assert j.GetTitle() == "TeleZapp PRO: Ana"
+    j._ao_tempo_da_gravacao(None)
+    assert j.GetTitle() == "TeleZapp PRO: Ana"
+
+
 def test_gravacao_vai_para_a_conversa_em_que_comecou(j, tmp_path):
     """Com a janela da gravacao sem travar o programa, a pessoa pode trocar de
     conversa antes de enviar: a gravacao segue para a de origem."""
@@ -7892,10 +8580,12 @@ def test_novo_topico_pede_o_nome_cria_e_abre_o_topico(j, monkeypatch):
 
     class SemThread:
         def __init__(self, target=None, args=(), **k):
-            self.alvo = target
+            self.alvo, self.args = target, args
 
         def start(self):
-            self.alvo()
+            if getattr(self.alvo, "__module__", "") == "telezapp.acessibilidade.fala":
+                return          # o som toca em thread propria: aqui, mudo
+            self.alvo(*self.args)
     monkeypatch.setattr(jm.wx, "TextEntryDialog", Pergunta, raising=False)
     monkeypatch.setattr(jm.threading, "Thread", SemThread)
     monkeypatch.setattr(jm.wx, "CallAfter", lambda f, *a: f(*a))
@@ -7923,6 +8613,8 @@ def test_tom_de_chamada_feita_repete_pelo_tom_escolhido_e_o_toque_a_cada_3s(
     prazos = []
     monkeypatch.setattr(jm.wx, "CallLater",
                         lambda ms, f, *a: prazos.append(ms), raising=False)
+    # o toque do pacote de sons escolhido nao pode alterar o intervalo
+    monkeypatch.setattr(jm, "duracao_do_som", lambda tipo, servico="": 0.48)
     jm.definir_tom_de_chamada("europa")
     j._repetir_toque(object(), "chamando", "chamando")
     jm.definir_tom_de_chamada("eua")
@@ -7930,6 +8622,30 @@ def test_tom_de_chamada_feita_repete_pelo_tom_escolhido_e_o_toque_a_cada_3s(
     j._repetir_toque(object(), "tocando", "toque")
     jm.definir_tom_de_chamada("europa")
     assert prazos == [4000, 6000, 3000]
+
+
+def test_toque_espera_o_fim_do_som_e_nao_repete_duas_cadeias(j, monkeypatch):
+    timers = []
+
+    def call_later(ms, func, *args):
+        t = types.SimpleNamespace(ms=ms, cancelado=False)
+        t.Cancel = lambda: setattr(t, "cancelado", True)
+        timers.append(t)
+        return t
+
+    monkeypatch.setattr(jm.wx, "CallLater", call_later, raising=False)
+    monkeypatch.setattr(jm, "duracao_do_som", lambda tipo, servico="": 9.0)
+    j._repetir_toque(object(), "tocando", "toque", "whatsapp")
+    assert timers[0].ms == 9040          # 9 s de som + 40 ms de pausa
+
+    # Uma nova atualizacao da janela cancela o timer anterior.
+    j._repetir_toque(object(), "tocando", "toque", "whatsapp")
+    assert timers[0].cancelado and not timers[1].cancelado
+
+    # Som curto mantem o intervalo de fabrica.
+    monkeypatch.setattr(jm, "duracao_do_som", lambda tipo, servico="": 0.48)
+    j._repetir_toque(object(), "tocando", "toque")
+    assert timers[2].ms == jm.INTERVALO_TOQUE_MS
 
 
 def test_telefone_fora_do_whatsapp_diz_o_motivo_certo(j):
@@ -8132,6 +8848,27 @@ def test_conversa_limpa_no_celular_deixa_o_que_chegou_depois(j):
     j.b.publicar(ev.ConversaLimpaNoCelular("t1", "10", AGORA - 20))
     assert [x.id for x in j.banco.mensagens("t1", "10")] == ["2"]
     assert j.previas[("t1", "10")][1] == "nova"
+
+
+def test_previa_empate_de_data_fica_com_a_de_id_maior(j):
+    """Robo que responde no mesmo segundo: a resposta (id maior) chega antes
+    da minha mensagem enviada (id menor) e a previa nao volta para a minha."""
+    j.b.publicar(ev.ConversasAtualizadas("t1", [
+        conv("10", "Bot", data=AGORA)]))
+    _com_previas(j, [])
+    chave = ("t1", "10")
+    resposta = m.Mensagem("t1", "10", "21", texto="resposta", data=AGORA)
+    minha = m.Mensagem("t1", "10", "20", texto="pergunta", data=AGORA,
+                       minha=True)
+    assert j._atualizar_previa(chave, resposta)
+    assert not j._atualizar_previa(chave, minha)
+    assert j.previas[chave][1] == "resposta"
+    # na ordem certa tambem
+    j.previas.pop(chave)
+    j._previa_ids.pop(chave)
+    assert j._atualizar_previa(chave, minha)
+    assert j._atualizar_previa(chave, resposta)
+    assert j.previas[chave][1] == "resposta"
 
 
 def test_mensagem_apagada_refaz_a_previa_com_a_que_sobrou(j):
@@ -9333,6 +10070,55 @@ def _com_celular(j, monkeypatch):
     return pedidos
 
 
+def test_onde_tambem_depende_do_servico(j):
+    tele = j.indice[("t1", "20")]
+    zap = m.Conversa("w1", "30", "Zap", "whatsapp", "privada", data=AGORA)
+    assert j._onde_tambem([tele]) == "na conta do Telegram"
+    assert j._onde_tambem([zap]) == "no celular"
+    assert j._onde_tambem([tele, zap]) == "na conta"
+
+
+def test_lembrar_celular_pula_o_aviso_so_com_telegram(j, monkeypatch):
+    tele = j.indice[("t1", "20")]
+    zap = m.Conversa("w1", "30", "Zap", "whatsapp", "privada", data=AGORA)
+    avisos = []
+    monkeypatch.setattr(jm.wx, "MessageBox",
+                        lambda *a, **k: avisos.append(a) or jm.wx.OK)
+    assert j._lembrar_celular(convs=[tele]) is True
+    assert avisos == []                       # so Telegram: sem aviso
+    assert j._lembrar_celular(convs=[tele, zap]) is True
+    assert len(avisos) == 1                   # tem WhatsApp: avisa
+
+
+def test_perguntar_para_todos_so_pergunta_quando_o_servico_deixa(
+        j, monkeypatch):
+    tele = j.indice[("t1", "20")]
+    zap = m.Conversa("w1", "30", "Zap", "whatsapp", "privada", data=AGORA)
+    prov_t1 = j.contas.provedor("t1")
+    prov_t1.APAGA_PARA_TODOS = False
+    assert j._perguntar_para_todos([zap]) is False   # whatsapp nunca pergunta
+    chamadas = []
+    monkeypatch.setattr(jm.wx, "MessageBox",
+                        lambda *a, **k: chamadas.append(a) or jm.wx.YES)
+    prov_t1.APAGA_PARA_TODOS = True
+    assert j._perguntar_para_todos([tele]) is True
+    assert len(chamadas) == 1
+    assert "administrador" not in chamadas[0][0]   # privada: sem o aviso
+    tele_grupo = m.Conversa("t1", "21", "Grupo", "telegram", "grupo",
+                            data=AGORA)
+    chamadas.clear()
+    assert j._perguntar_para_todos([tele_grupo]) is True
+    assert "administrador" in chamadas[0][0]
+
+
+def test_kw_para_todos_so_manda_ao_servico_que_aceita(j):
+    prov_t1 = j.contas.provedor("t1")
+    prov_t1.APAGA_PARA_TODOS = True
+    assert j._kw_para_todos(prov_t1, True) == {"para_todos": True}
+    prov_t1.APAGA_PARA_TODOS = False
+    assert j._kw_para_todos(prov_t1, True) == {}
+
+
 def test_item_limpar_a_conversa_fica_no_menu_conversas_e_age_na_em_foco(
         j, monkeypatch):
     assert "limpar_conversa" in j.itens
@@ -9411,7 +10197,8 @@ def test_limpar_varias_conversas_marcadas_com_uma_pergunta_so(j, monkeypatch):
     assert not j.banco.mensagens("t1", "20", 1)
     assert not j.banco.mensagens("t1", "21", 1)
     assert c1.chave in j.indice and c2.chave in j.indice   # seguem na lista
-    assert "2 conversas limpadas" in falas[-1] and "celular" in falas[-1]
+    assert "2 conversas limpadas" in falas[-1]
+    assert "na conta do Telegram" in falas[-1]
 
 
 # ------------------------------------------- pedidos do CWB (TeleZapp PRO)
@@ -9583,32 +10370,72 @@ def _contas_para_filtros():
                                  ("t1", "telegram", "Tel")])
 
 
-def test_formulario_do_filtro_sugere_o_nome_e_respeita_o_que_a_pessoa_escreve():
+def _condicoes_falsas(monkeypatch, jf, respostas):
+    """Troca a janela de Contem/Nao contem por uma que devolve, em ordem, as
+    marcas de `respostas` ([(contas, tipos)])."""
+    abertas = []
+
+    class CondicoesFalsa:
+        def __init__(self, pai, titulo, ajuda, contas, tipos, mc=(), mt=()):
+            self.titulo, self.contas, self.tipos = titulo, contas, tipos
+            self.entrada = (list(mc), list(mt))
+            abertas.append(self)
+
+        def ShowModal(self):
+            return wx_falso.ID_OK
+
+        def contas_marcadas(self):
+            return respostas[len(abertas) - 1][0]
+
+        def tipos_marcados(self):
+            return respostas[len(abertas) - 1][1]
+
+        def Destroy(self):
+            pass
+    monkeypatch.setattr(jf, "DialogoCondicoes", CondicoesFalsa)
+    return abertas
+
+
+def test_formulario_do_filtro_sugere_o_nome_e_respeita_o_que_a_pessoa_escreve(
+        monkeypatch):
     from telezapp.interface import filtros as jf
+    abertas = _condicoes_falsas(monkeypatch, jf, [
+        (["whatsapp"], ["nao_lidas", "grupos", "arquivadas"]),
+        ([], ["silenciadas"])])
     d = jf.DialogoNovoFiltro(None, _contas_para_filtros(), [])
     assert d.nome.GetValue() == "Todas as conversas"       # nada marcado
-    d.lista_contas.Check(2)                               # WhatsApp
-    for i, (valor, _) in enumerate(d._tipos):
-        if valor in ("nao_lidas", "grupos", "arquivadas"):
-            d.lista_tipos.Check(i)
-    d._marcou(None)
+    assert "nada marcado" in d.resumo_contem.GetLabel()
+    d.abrir_contem()
+    assert abertas[0].titulo == "Contém"
     assert d.nome.GetValue() == "WhatsApp, Não lidas, Grupos, Arquivadas"
+    assert d.resumo_contem.GetLabel() == (
+        "Contém: WhatsApp, Não lidas, Grupos, Arquivadas")
+    d.abrir_nao_contem()
+    assert abertas[1].titulo == "Não contém"
+    assert "todas" not in [v for v, _ in abertas[1].tipos]  # nao serve p/ tirar
+    assert m_todas_fora(abertas[1].contas)
+    assert d.nome.GetValue() ==         "WhatsApp, Não lidas, Grupos, Arquivadas menos Silenciadas"
+    assert d.resumo_nao_contem.GetLabel() == "Não contém: Silenciadas"
     d.nome.SetValue("Meu zap")
     d._digitou(None)                                      # a pessoa escreveu
-    d.lista_tipos.Check(0)
-    d._marcou(None)
+    d._atualizar()
     assert d.nome.GetValue() == "Meu zap"                 # nao muda mais
     filtro = d.resultado()
     assert filtro["nome"] == "Meu zap"
     assert filtro["contas"] == ["whatsapp"]
+    assert filtro["nao_tipos"] == ["silenciadas"] and         "nao_contas" not in filtro
     assert "trancadas" not in dict(d._tipos)              # nao ha trancadas
-    assert set(filtro["tipos"]) == {"todas", "nao_lidas", "grupos",
-                                    "arquivadas"}
 
 
-def test_formulario_do_filtro_nao_salva_vazio_e_nao_repete_nome():
+def m_todas_fora(contas):
+    return "todas" not in [v for v, _ in contas]
+
+
+def test_formulario_do_filtro_nao_salva_vazio_nem_repetido_e_nao_repete_nome(
+        monkeypatch):
     from telezapp.interface import filtros as jf
     wx_falso.mensagens.clear()
+    _condicoes_falsas(monkeypatch, jf, [([], ["grupos"]), ([], ["grupos"])])
     d = jf.DialogoNovoFiltro(None, _contas_para_filtros(), [
         {"id": "f1", "nome": "Grupos", "contas": [], "tipos": ["grupos"]}])
 
@@ -9620,15 +10447,39 @@ def test_formulario_do_filtro_nao_salva_vazio_e_nao_repete_nome():
     e = Evt()
     d._salvar(e)                                          # nada marcado
     assert not e.pulou and "pelo menos um item" in wx_falso.mensagens[-1]
-    d.lista_tipos.Check(4)                                # Grupos
-    d._marcou(None)
+    d.abrir_contem()
+    d.abrir_nao_contem()                                  # o mesmo em ambos
+    e = Evt()
+    d._salvar(e)
+    assert not e.pulou and "mesmo item" in wx_falso.mensagens[-1]
+    d._nao_contem = ([], [])
+    d._atualizar()
     e = Evt()
     d._salvar(e)
     assert e.pulou
     assert d.resultado()["nome"] == "Grupos (2)"          # nome ja usado
 
 
-def test_janela_de_filtros_cria_renomeia_e_exclui(monkeypatch):
+def test_editar_filtro_comeca_com_o_que_ele_ja_tem_e_guarda_o_id(
+        monkeypatch):
+    from telezapp.interface import filtros as jf
+    abertas = _condicoes_falsas(monkeypatch, jf, [(["whatsapp"], ["grupos"])])
+    velho = {"id": "f1", "nome": "Meu filtro", "contas": ["telegram"],
+             "tipos": ["canais"], "nao_tipos": ["silenciadas"]}
+    d = jf.DialogoNovoFiltro(None, _contas_para_filtros(), [velho],
+                             filtro=velho)
+    assert d.GetTitle() == "Editar filtro"
+    assert d.nome.GetValue() == "Meu filtro"
+    assert d.resumo_nao_contem.GetLabel() == "Não contém: Silenciadas"
+    d.abrir_contem()
+    assert abertas[0].entrada == (["telegram"], ["canais"])   # ja marcado
+    f = d.resultado()
+    assert f["id"] == "f1" and f["nome"] == "Meu filtro"      # nao muda sozinho
+    assert f["contas"] == ["whatsapp"] and f["tipos"] == ["grupos"]
+    assert f["nao_tipos"] == ["silenciadas"]
+
+
+def test_janela_de_filtros_cria_edita_renomeia_e_exclui(monkeypatch):
     from telezapp.interface import filtros as jf
     guardado = [{"ativo": False, "lista": []}]
     dita = []
@@ -9660,6 +10511,15 @@ def test_janela_de_filtros_cria_renomeia_e_exclui(monkeypatch):
     assert d.novo_filtro() is True
     assert [f["nome"] for f in guardado[0]["lista"]] == ["Grupos"]
     assert d.lista.itens == ["Grupos"]
+    class EditorFalso(FormularioFalso):
+        def resultado(self):
+            return {"id": "f1", "nome": "Grupos 2", "contas": [],
+                    "tipos": ["grupos"], "nao_tipos": ["silenciadas"]}
+    monkeypatch.setattr(jf, "DialogoNovoFiltro", EditorFalso)
+    assert d.editar_filtro() is True
+    assert guardado[0]["lista"][0]["nao_tipos"] == ["silenciadas"]
+    assert guardado[0]["lista"][0]["nome"] == "Grupos 2"
+    assert "alterado" in dita[-1]
     wx_falso.texto_digitado[0] = "Só grupos"
     try:
         assert d.renomear_filtro() is True
@@ -9984,3 +10844,908 @@ def test_tecla_apertada_zera_o_tempo_parado_das_trancadas(j):
     wx_falso._foco[0] = j.lista_conv
     j._char_hook(Tecla(wx_falso.WXK_DOWN))
     assert time.monotonic() - j._atividade < 5
+
+
+# --------------------- chat de voz e lives do Telegram (experimental)
+class ProvedorDeChatDeVoz(ProvedorFalso):
+    suporta_chat_de_voz = True
+
+    def __init__(self):
+        super().__init__()
+        self.chamadas_de_voz = []
+
+    def entrar_chat_de_voz(self, cid, mic="", saida="", criar=False):
+        self.chamadas_de_voz.append(("entrar", cid, mic, saida, criar))
+
+    def camera_chat_de_voz(self, ligar, nome=""):
+        self.chamadas_de_voz.append(("camera", ligar, nome))
+
+    def tela_chat_de_voz(self, acao, nome="", com_som=True):
+        self.chamadas_de_voz.append(("tela", acao, nome, com_som))
+
+    def som_pc_chat_de_voz(self, ligar, saida=""):
+        self.chamadas_de_voz.append(("som", ligar, saida))
+
+    def sair_chat_de_voz(self):
+        self.chamadas_de_voz.append(("sair",))
+
+    def silenciar_chat_de_voz(self, mudo):
+        self.chamadas_de_voz.append(("mudo", mudo))
+
+    def levantar_mao_chat_de_voz(self, sim):
+        self.chamadas_de_voz.append(("mao", sim))
+
+    def dispositivos_de_audio(self):
+        return [], []
+
+
+def _grupo_do_telegram(j):
+    j.contas.p = ProvedorDeChatDeVoz()
+    j.contas.provedores["t1"] = j.contas.p
+    c = m.Conversa("t1", "-100123", "Amigos", "telegram", "grupo",
+                   data=AGORA)
+    j.b.publicar(ev.ConversasAtualizadas("t1", [c]))
+    j.estados["t1"] = ev.CONECTADA
+    return j.indice[("t1", "-100123")]
+
+
+def test_chat_de_voz_so_com_a_caixa_dos_recursos_experimentais(j):
+    c = _grupo_do_telegram(j)
+    assert j.cfg.get("chat_de_voz_telegram") is False
+    assert not j._chat_de_voz_disponivel(c)
+    j.cfg.set("chat_de_voz_telegram", True)
+    assert j._chat_de_voz_disponivel(c)
+    privada = conv("10", "Ana")
+    assert not j._chat_de_voz_disponivel(privada)
+
+
+def test_entrar_sem_a_caixa_explica_onde_ligar(j):
+    c = _grupo_do_telegram(j)
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    j._entrar_chat_de_voz(c)
+    assert "Recursos experimentais" in ditas[-1]
+    assert j.contas.p.chamadas_de_voz == []
+
+
+def test_entrar_com_a_caixa_pede_ao_provedor_e_avisa_que_e_experimental(j):
+    c = _grupo_do_telegram(j)
+    j.cfg.set("chat_de_voz_telegram", True)
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    j._entrar_chat_de_voz(c)
+    assert j.contas.p.chamadas_de_voz[0][:2] == ("entrar", "-100123")
+    assert "experimental" in ditas[-1] and "Amigos" in ditas[-1]
+
+
+def test_ligar_em_grupo_com_a_caixa_marcada_entra_no_chat_de_voz(j):
+    c = _grupo_do_telegram(j)
+    j.cfg.set("chat_de_voz_telegram", True)
+    j.fala.falar = lambda t, interromper=False: None
+    j._ligar_para(c)
+    assert j.contas.p.chamadas_de_voz[0][0] == "entrar"
+
+
+def test_evento_do_chat_de_voz_abre_fala_e_encerra(j, monkeypatch):
+    from telezapp.nucleo import chat_de_voz as cv
+    monkeypatch.setattr(jm.prioridade, "chamada_em_curso", lambda *a: None)
+    monkeypatch.setattr(jm, "bipe", lambda *a, **k: None)
+    atualizados = []
+    j._atualizar_dialogo_chat_voz = lambda c: atualizados.append(c.estado)
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    j.b.publicar(ev.EstadoChatDeVoz("t1", "-100123", cv.CONECTANDO, "Amigos"))
+    assert j.chat_voz is not None and j.chat_voz.estado == cv.CONECTANDO
+    assert "experimental" in ditas[-1]
+    j.b.publicar(ev.EstadoChatDeVoz(
+        "t1", "-100123", cv.DENTRO, "Amigos", participantes=(
+            (1, "Ana", True, False, False),), total=1))
+    assert "Dentro de chat de voz" in ditas[-1] and "silenciado" in ditas[-1]
+    j.b.publicar(ev.EstadoChatDeVoz(
+        "t1", "-100123", cv.DENTRO, "Amigos", aviso="Bruno entrou.",
+        participantes=((1, "Ana", True, False, False),), total=2))
+    assert ditas[-1] == "Bruno entrou."
+    j.b.publicar(ev.EstadoChatDeVoz(
+        "t1", "-100123", cv.DENTRO, "Amigos", mudo=False,
+        participantes=((1, "Ana", True, False, False),), total=2))
+    assert ditas[-1] == "Microfone aberto."
+    j.b.publicar(ev.EstadoChatDeVoz("t1", "-100123", cv.ENCERRADO, "Amigos",
+                                    motivo=cv.TERMINOU))
+    assert "terminou" in ditas[-1] and j.chat_voz is None
+    assert atualizados[-1] == cv.ENCERRADO
+
+
+def test_chat_de_voz_comecou_fala_e_marca_a_linha_da_conversa(j):
+    c = _grupo_do_telegram(j)
+    j.cfg.set("chat_de_voz_avisar_inicio", True)
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    assert "em andamento" not in j._rotulo_da_conversa(c)
+    j.b.publicar(ev.ChatDeVozAtivo("t1", "-100123", True, False, True))
+    assert ditas[-1] == "Chat de voz começou em Amigos."
+    assert "chat de voz em andamento" in j._rotulo_da_conversa(c)
+    j.b.publicar(ev.ChatDeVozAtivo("t1", "-100123", False))
+    assert "em andamento" not in j._rotulo_da_conversa(c)
+
+
+def test_live_de_canal_diz_live_e_o_que_ja_estava_em_andamento_nao_fala(j):
+    c = _grupo_do_telegram(j)
+    j.cfg.set("chat_de_voz_avisar_inicio", True)
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    j.b.publicar(ev.ChatDeVozAtivo("t1", "-100123", True, True))   # ja estava
+    assert ditas == []
+    assert "live em andamento" in j._rotulo_da_conversa(c)
+
+
+def test_sem_a_caixa_dos_avisos_nada_muda_na_lista_nem_fala(j):
+    c = _grupo_do_telegram(j)
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    j.b.publicar(ev.ChatDeVozAtivo("t1", "-100123", True, False, True))
+    assert ditas == [] and "em andamento" not in j._rotulo_da_conversa(c)
+    assert j.vozes == {}
+
+
+def test_quem_esta_falando_fala_os_nomes(j):
+    from telezapp.nucleo import chat_de_voz as cv
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    j._quem_fala_no_chat_de_voz()
+    assert ditas[-1] == "Nenhum chat de voz em andamento."
+    c = cv.ChatDeVoz("t1", "-100123", "Amigos", estado=cv.DENTRO)
+    c.participantes = [cv.Participante(1, "Ana", falando=True),
+                       cv.Participante(2, "Bia")]
+    j.chat_voz = c
+    j._quem_fala_no_chat_de_voz()
+    assert ditas[-1] == "Ana está falando."
+
+
+def _com_chat_de_voz_dentro(j, ouvinte=False):
+    from telezapp.nucleo import chat_de_voz as cv
+    c = cv.ChatDeVoz("t1", "-100123", "Amigos", estado=cv.DENTRO,
+                     ouvinte=ouvinte, suporta_video=True, suporta_tela=True,
+                     suporta_som_pc=True)
+    j.chat_voz = c
+    return c
+
+
+def test_iniciar_chat_de_voz_pede_a_caixa_e_confirmacao(j, monkeypatch):
+    c = _grupo_do_telegram(j)
+    j.cfg.set("chat_de_voz_telegram", True)
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    j._iniciar_chat_de_voz()
+    assert "Recursos experimentais" in ditas[-1]
+    assert j.contas.p.chamadas_de_voz == []
+    j.cfg.set("chat_de_voz_iniciar", True)
+    perguntas = []
+    monkeypatch.setattr(
+        jm.wx, "MessageBox",
+        lambda texto, *a, **k: (perguntas.append(texto), jm.wx.NO)[1])
+    j._iniciar_chat_de_voz()
+    assert "avisados" in perguntas[0] and "Amigos" in perguntas[0]
+    assert ditas[-1] == "Nada foi iniciado."
+    assert j.contas.p.chamadas_de_voz == []
+    monkeypatch.setattr(jm.wx, "MessageBox", lambda *a, **k: jm.wx.YES)
+    j._iniciar_chat_de_voz()
+    assert j.contas.p.chamadas_de_voz[-1] == (
+        "entrar", "-100123", "", "", True)
+
+
+def test_camera_tela_e_som_do_chat_de_voz_pedem_ao_provedor(j):
+    _grupo_do_telegram(j)
+    c = _com_chat_de_voz_dentro(j)
+    c.conta_id = "t1"
+    j.fala.falar = lambda t, interromper=False: None
+    j._camera_do_chat_de_voz()
+    j._tela_do_chat_de_voz()
+    j._som_pc_do_chat_de_voz()
+    chamadas = j.contas.p.chamadas_de_voz
+    assert chamadas[0][:2] == ("camera", True)
+    assert chamadas[1][:2] == ("tela", "ligar")
+    assert chamadas[2][:2] == ("som", True)
+    c.camera = c.tela = c.som_pc = True
+    j._camera_do_chat_de_voz()
+    j._tela_do_chat_de_voz()
+    j._som_pc_do_chat_de_voz()
+    assert [x[:2] for x in chamadas[3:]] == [
+        ("camera", False), ("tela", "parar"), ("som", False)]
+
+
+def test_em_live_camera_tela_e_som_nao_fazem_nada(j):
+    _grupo_do_telegram(j)
+    c = _com_chat_de_voz_dentro(j, ouvinte=True)
+    c.conta_id = "t1"
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    j._camera_do_chat_de_voz()
+    j._tela_do_chat_de_voz()
+    j._som_pc_do_chat_de_voz()
+    assert ditas == ["Em uma live você só ouve."] * 3
+    assert j.contas.p.chamadas_de_voz == []
+
+
+def test_mudanca_do_que_mandamos_e_falada(j, monkeypatch):
+    from telezapp.nucleo import chat_de_voz as cv
+    monkeypatch.setattr(jm.prioridade, "chamada_em_curso", lambda *a: None)
+    monkeypatch.setattr(jm, "bipe", lambda *a, **k: None)
+    j._atualizar_dialogo_chat_voz = lambda c: None
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    base = dict(estado=cv.DENTRO, participantes=(), total=1)
+    j.b.publicar(ev.EstadoChatDeVoz("t1", "-100123", nome="Amigos", **base))
+    j.b.publicar(ev.EstadoChatDeVoz("t1", "-100123", nome="Amigos",
+                                    camera=True, **base))
+    assert ditas[-1] == "Câmera ligada."
+    j.b.publicar(ev.EstadoChatDeVoz("t1", "-100123", nome="Amigos",
+                                    tela=True, som_pc=True, **base))
+    assert "Compartilhando a tela e o som do computador." in ditas[-1] or \
+        "Câmera desligada." in ditas[-1]
+
+
+from telezapp.nucleo import chamadas as ch  # noqa: E402
+
+# --------------------- chamadas em grupo do WhatsApp (experimental)
+GRUPO_WA = "120363000000000001@g.us"
+
+
+class ProvedorWaGrupo(ProvedorFalso):
+    suporta_chamadas = True
+    suporta_chamada_em_grupo = True
+    suporta_video = False
+
+    def __init__(self):
+        super().__init__()
+        self.feito = []
+        self.candidatos = [("1@lid", "Bia"), ("2@lid", "Caio")]
+
+    def ligar(self, cid, mic="", saida="", video=False, camera=None):
+        self.feito.append(("ligar", cid, video))
+
+    def entrar_chamada_em_andamento(self, cid, call_id, mic="", saida="",
+                                    camera=None):
+        self.feito.append(("entrar", cid, call_id))
+
+    def candidatos_da_chamada(self, cid):
+        return list(self.candidatos)
+
+    def adicionar_participantes_chamada(self, cid, alvos):
+        self.feito.append(("convidar", cid, list(alvos)))
+
+    def dispositivos_de_audio(self):
+        return [], []
+
+
+def _grupo_do_whatsapp(j):
+    j.contas.p = ProvedorWaGrupo()
+    j.contas.provedores["w1"] = j.contas.p
+    c = m.Conversa("w1", GRUPO_WA, "Amigos", "whatsapp", "grupo", data=AGORA)
+    j.b.publicar(ev.ConversasAtualizadas("w1", [c]))
+    j.estados["w1"] = ev.CONECTADA
+    return j.indice[("w1", GRUPO_WA)]
+
+
+def test_botao_do_grupo_do_whatsapp_so_com_a_caixa(j):
+    c = _grupo_do_whatsapp(j)
+    assert j._rotulo_do_botao_de_grupo(c) == ""
+    j.cfg.set("chamada_grupo_whatsapp", True)
+    assert j._rotulo_do_botao_de_grupo(c) == "Iniciar chamada em grupo"
+    j.em_andamento[c.chave] = "G9"
+    assert j._rotulo_do_botao_de_grupo(c) == "Iniciar chamada em grupo"
+    j.cfg.set("chamada_em_andamento_whatsapp", True)
+    assert j._rotulo_do_botao_de_grupo(c) == "Entrar na chamada em andamento"
+
+
+def test_ligar_para_o_grupo_do_whatsapp_sem_pedir_video_so_liga_a_voz(j):
+    c = _grupo_do_whatsapp(j)
+    j.cfg.set("chamada_grupo_whatsapp", True)
+    j.fala.falar = lambda t, interromper=False: None
+    j._ligar_para(c)
+    assert j.contas.p.feito == [("ligar", GRUPO_WA, False)]
+
+
+def test_video_em_grupo_sem_a_caixa_avisa_e_nao_liga(j):
+    c = _grupo_do_whatsapp(j)
+    j.cfg.set("chamada_grupo_whatsapp", True)
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    j._ligar_para(c, video=True)
+    assert j.contas.p.feito == []
+    assert any("Vídeo nas chamadas em grupo" in t for t in ditas)
+
+
+def test_ligar_para_o_grupo_sem_a_caixa_explica_que_nao_da(j):
+    c = _grupo_do_whatsapp(j)
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    j._ligar_para(c)
+    assert "não para grupos" in ditas[-1]
+    assert j.contas.p.feito == []
+
+
+def test_com_chamada_em_andamento_ligar_entra_nela(j):
+    c = _grupo_do_whatsapp(j)
+    j.cfg.set("chamada_grupo_whatsapp", True)
+    j.cfg.set("chamada_em_andamento_whatsapp", True)
+    j.fala.falar = lambda t, interromper=False: None
+    j.b.publicar(ev.ChamadaEmAndamento("w1", GRUPO_WA, "G9", "1@lid"))
+    assert j.em_andamento[c.chave] == "G9"
+    j._ligar_para(c)
+    assert j.contas.p.feito == [("entrar", GRUPO_WA, "G9")]
+    j.b.publicar(ev.ChamadaEmAndamento("w1", GRUPO_WA, "G9", ativa=False))
+    assert c.chave not in j.em_andamento
+
+
+def test_chamada_em_grupo_na_janela_mostra_participantes_e_fala_quem_entra(
+        j, monkeypatch):
+    monkeypatch.setattr(jm.prioridade, "chamada_em_curso", lambda *a: None)
+    monkeypatch.setattr(jm, "bipe", lambda *a, **k: None)
+    j._atualizar_dialogo_chamada = lambda c: None
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    base = dict(nome="Amigos", grupo=True, suporta_adicionar=True)
+    j.b.publicar(ev.EstadoChamada("w1", GRUPO_WA, ch.EM_CHAMADA,
+                                  participantes=(("1@lid", "Bia",
+                                                  "connected"),), **base))
+    assert j.chamada.grupo is True and j.chamada.suporta_adicionar is True
+    assert ch.conectados(j.chamada) == 1
+    j.b.publicar(ev.EstadoChamada(
+        "w1", GRUPO_WA, ch.EM_CHAMADA, participantes=(
+            ("1@lid", "Bia", "connected"), ("2@lid", "Caio", "connected")),
+        **base))
+    assert ditas[-1] == "Caio entrou na chamada."
+    assert ch.conectados(j.chamada) == 2
+
+
+def test_adicionar_participantes_abre_a_lista_e_convida_os_marcados(
+        j, monkeypatch):
+    c = _grupo_do_whatsapp(j)
+    j.chamada = ch.Chamada("w1", GRUPO_WA, "Amigos", False, ch.EM_CHAMADA,
+                           grupo=True, suporta_adicionar=True)
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    visto = {}
+
+    class DialogoFalso:
+        def __init__(self, dono, candidatos, quem):
+            visto["candidatos"] = candidatos
+
+        def ShowModal(self):
+            return jm.wx.ID_OK
+
+        def escolhidos(self):
+            return [visto["candidatos"][1]]
+
+        def Destroy(self):
+            pass
+    monkeypatch.setattr(jm, "DialogoConvidar", DialogoFalso)
+    j._mostrar_convites(j.chamada, j.contas.p,
+                        j.contas.p.candidatos_da_chamada(GRUPO_WA))
+    assert j.contas.p.feito == [("convidar", GRUPO_WA, [("2@lid", "Caio")])]
+    assert "Convidando 1 pessoa" in ditas[-1]
+
+
+def test_adicionar_participantes_sem_ninguem_para_convidar(j):
+    _grupo_do_whatsapp(j)
+    j.chamada = ch.Chamada("w1", GRUPO_WA, "Amigos", False, ch.EM_CHAMADA,
+                           grupo=True, suporta_adicionar=True)
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    j._mostrar_convites(j.chamada, j.contas.p, [])
+    assert ditas[-1] == "Não há ninguém para convidar."
+
+
+def test_adicionar_sem_chamada_em_andamento_ou_sem_a_caixa_explica(j):
+    _grupo_do_whatsapp(j)
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    j._adicionar_participantes()
+    assert "em andamento" in ditas[-1]
+    j.chamada = ch.Chamada("w1", GRUPO_WA, "Amigos", False, ch.EM_CHAMADA,
+                           grupo=True, suporta_adicionar=False)
+    j._adicionar_participantes()
+    assert "Recursos experimentais" in ditas[-1]
+
+
+def test_resultado_dos_convites_e_falado(j):
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    j.b.publicar(ev.ResultadoDeConvites(
+        "w1", GRUPO_WA, (("Bia", "invited"), ("Caio", "failed"))))
+    assert ditas[-1] == "Convidei Bia. Não consegui convidar Caio."
+
+
+def test_segunda_chamada_avisa_e_atalhos_trocam_ou_recusam(j, monkeypatch):
+    sons = []
+    monkeypatch.setattr(jm, "bipe", lambda t, *a, **k: sons.append(t))
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    chamadas = []
+
+    class P:
+        suporta_video = False
+
+        def aceitar_chamada_em_espera(self, cid, mic, saida, camera=None):
+            chamadas.append(("aceitar", cid))
+
+        def recusar_chamada_em_espera(self, cid):
+            chamadas.append(("recusar", cid))
+    monkeypatch.setattr(j, "_provedor_de_chamada", lambda conta: P())
+    j.b.publicar(ev.ChamadaEmEspera("t1", "20", "Ana", False, "tocando"))
+    dlg = j.espera_de_chamada["dlg"]
+    assert sons[-1] == "toque"
+    assert "está ligando por voz enquanto você está em outra chamada" in \
+        ditas[-1]
+    assert "Encerrar" in dlg.aceitar.GetLabel() and \
+        "Recusar" in dlg.recusar.GetLabel()
+    # o atalho de recusar recusa so a nova; o de atender troca de chamada
+    j._ids_globais = {"recusar_global": 7}
+    j._ao_atalho_global(types.SimpleNamespace(GetId=lambda: 7))
+    assert chamadas == [("recusar", "20")]
+    j._ids_globais = {"atender_global": 8}
+    j._ao_atalho_global(types.SimpleNamespace(GetId=lambda: 8))
+    assert chamadas[-1] == ("aceitar", "20")
+    assert j.espera_de_chamada is None
+
+
+def test_segunda_chamada_que_acaba_atualiza_o_aviso(j, monkeypatch):
+    monkeypatch.setattr(jm, "bipe", lambda *a, **k: None)
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    j.b.publicar(ev.ChamadaEmEspera("t1", "20", "Ana", False, "tocando"))
+    dlg = j.espera_de_chamada["dlg"]
+    j.b.publicar(ev.ChamadaEmEspera("t1", "20", "Ana", False, "perdida"))
+    assert j.espera_de_chamada is None
+    assert "sem ser atendida" in dlg.aviso.GetLabel()
+    assert "sem ser atendida" in ditas[-1]
+
+
+def test_segunda_chamada_que_vira_comum_fecha_o_aviso(j, monkeypatch):
+    monkeypatch.setattr(jm, "bipe", lambda *a, **k: None)
+    j.fala.falar = lambda *a, **k: None
+    j.b.publicar(ev.ChamadaEmEspera("t1", "20", "Ana", False, "tocando"))
+    assert j.espera_de_chamada is not None
+    j.b.publicar(ev.EstadoChamada("t1", "20", ch.TOCANDO, "Ana", True))
+    assert j.espera_de_chamada is None
+
+
+def test_nova_enquete_avancada_so_com_a_caixa_experimental(j, monkeypatch):
+    _abrir_com_caixa(j)
+    pedidos, vistos = [], []
+    j.contas.p.PODE_CRIAR_ENQUETE = True
+    j.contas.p.PODE_ENQUETE_AVANCADA = True
+    j.contas.p.criar_enquete = lambda *a, **k: pedidos.append((a, k))
+    j.estados["t1"] = ev.CONECTADA
+    monkeypatch.setattr(j.contas, "servico", lambda c: "whatsapp")
+
+    def pedir(pai, servico, fala, avancada=False):
+        vistos.append(avancada)
+        base = ("Q?", ["A", "B"], False, False)
+        return base + ({"quiz": 0},) if avancada else base
+    monkeypatch.setattr(jm.ui_nova_enquete, "pedir_enquete", pedir)
+    j.cfg.set("enquetes_avancadas_whatsapp", False)
+    j._nova_enquete()
+    assert vistos == [False] and pedidos[-1][1] == {}
+    j.cfg.set("enquetes_avancadas_whatsapp", True)
+    j._nova_enquete()
+    assert vistos == [False, True]
+    assert pedidos[-1][1] == {"avancada": {"quiz": 0}}
+
+
+# ------------------------------------------------ ritmo do encaminhamento
+def _dialogo_que_escolhe(monkeypatch, *rodadas):
+    """Um DialogoEncaminhar falso que escolhe, a cada abertura, a proxima
+    lista de destinos de `rodadas`."""
+    from telezapp.interface import encaminhar as je
+    abertas = []
+
+    class Dialogo:
+        def __init__(self, *a, **k):
+            abertas.append(1)
+
+        def ShowModal(self):
+            return jm.wx.ID_OK
+
+        def escolhidos(self):
+            return rodadas[min(len(abertas), len(rodadas)) - 1]
+
+        def Destroy(self):
+            pass
+    monkeypatch.setattr(je, "DialogoEncaminhar", Dialogo)
+    return abertas
+
+
+def _msgs_de_texto(n):
+    return [m.Mensagem("t1", "10", "e%d" % i, texto="oi %d" % i,
+                       data=AGORA + i) for i in range(n)]
+
+
+def _wa(n):
+    return [("w%d" % i, "10", "Pessoa %d" % i, "privada") for i in range(n)]
+
+
+def test_encaminhar_muitos_nao_e_recusado_vai_para_a_fila_e_sai_devagar(
+        j, monkeypatch):
+    _abrir_com_caixa(j)
+    _dialogo_que_escolhe(monkeypatch, _wa(5))
+    perguntas, agendados, ditas = [], [], []
+    monkeypatch.setattr(jm.wx, "MessageBox",
+                        lambda t, *a, **k: perguntas.append(t) or jm.wx.YES)
+    monkeypatch.setattr(jm.wx, "CallLater",
+                        lambda ms, f, *a: agendados.append((ms, f)))
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    antes = len(j.contas.p.pedidos)
+    j._encaminhar(_msgs_de_texto(6))              # 30 envios, 10 na fila
+    assert "30 envios" in perguntas[0] and "10 ficam numa fila" in perguntas[0]
+    assert len(j.contas.p.pedidos) == antes + 1   # so o primeiro saiu
+    assert j._encaminhando and len(j._fila_enc) == 29
+    enviados = 1
+    while agendados:
+        ms, f = agendados.pop()
+        # os 20 primeiros esperam de 2 a 5 s; os outros, de 10 a 20 s
+        assert (2000 <= ms <= 5000) if enviados < 20 else \
+            (10000 <= ms <= 20000)
+        f()
+        enviados += 1
+    assert enviados == 30
+    assert len(j.contas.p.pedidos) == antes + 30
+    assert not j._encaminhando and not j._fila_enc
+    assert any("Os primeiros 20 saíram. Faltam 10" in t for t in ditas)
+    assert any("concluído: 30 envios" in t for t in ditas)
+
+
+def test_encaminhar_e_cancelado_na_pergunta_nao_envia_nada(j, monkeypatch):
+    _abrir_com_caixa(j)
+    _dialogo_que_escolhe(monkeypatch, _wa(5))
+    monkeypatch.setattr(jm.wx, "MessageBox", lambda *a, **k: jm.wx.NO)
+    antes = len(j.contas.p.pedidos)
+    j._encaminhar(_msgs_de_texto(5))              # 25 envios
+    assert len(j.contas.p.pedidos) == antes and not j._fila_enc
+
+
+def test_ate_20_envios_saem_devagar_sem_perguntar(j, monkeypatch):
+    _abrir_com_caixa(j)
+    _dialogo_que_escolhe(monkeypatch, _wa(3))
+    agendados, ditas = [], []
+    monkeypatch.setattr(jm.wx, "CallLater",
+                        lambda ms, f, *a: agendados.append((ms, f)))
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    antes = len(j.contas.p.pedidos)
+    j._encaminhar(_msgs_de_texto(1))
+    assert len(j.contas.p.pedidos) == antes + 1
+    assert 2000 <= agendados[0][0] <= 5000
+    while agendados:
+        agendados.pop()[1]()
+    assert len(j.contas.p.pedidos) == antes + 3 and not j._encaminhando
+    assert any("concluído: 3 envios" in t for t in ditas)
+
+
+def test_outro_encaminhamento_durante_um_entra_no_fim_da_mesma_fila(
+        j, monkeypatch):
+    _abrir_com_caixa(j)
+    _dialogo_que_escolhe(monkeypatch, _wa(2))
+    agendados, ditas = [], []
+    monkeypatch.setattr(jm.wx, "CallLater",
+                        lambda ms, f, *a: agendados.append((ms, f)))
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    antes = len(j.contas.p.pedidos)
+    j._encaminhar(_msgs_de_texto(1))              # 2 envios: 1 sai, 1 espera
+    j._encaminhar(_msgs_de_texto(1))              # +2 na mesma fila
+    assert len(j.contas.p.pedidos) == antes + 1
+    assert len(j._fila_enc) == 3
+    assert any("acrescentados à fila" in t for t in ditas)
+    while agendados:
+        agendados.pop()[1]()
+    assert len(j.contas.p.pedidos) == antes + 4 and not j._encaminhando
+
+
+def test_fechar_com_fila_de_encaminhamento_pergunta_e_o_nao_segura(
+        j, monkeypatch):
+    perguntas = []
+    monkeypatch.setattr(jm.wx, "MessageBox",
+                        lambda t, *a, **k: perguntas.append(t) or jm.wx.NO)
+    j._fila_enc = [("whatsapp", lambda: ("ok", None))] * 4
+
+    class Evt:
+        vetado = False
+
+        def Veto(self):
+            self.vetado = True
+    e = Evt()
+    j.cfg.set("segundo_plano", False)
+    j._ao_fechar(e)
+    assert e.vetado and "4 envios na fila" in perguntas[0]
+
+
+# ----------------------------- voz longa: converter em segundo plano
+def test_gravacao_rapida_longa_e_preparada_fora_da_janela_e_sai_sozinha(
+        j, monkeypatch, tmp_path):
+    from telezapp.midia.gravador import MICROFONE
+    _preparar_gravacao_rapida(j, monkeypatch, tmp_path)
+    monkeypatch.setattr(GravadorFalso, "decorrido", 460.0)
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    guardado = {}
+    monkeypatch.setattr(jm, "parar_em_segundo_plano",
+                        lambda g, depois: guardado.update(g=g, depois=depois))
+    j._gravar_rapido(MICROFONE)
+    j._gravar_rapido(MICROFONE)                    # para: converte fora
+    assert j._gravacao_rapida is None
+    assert any("Preparando a gravação de 7:40" in t for t in ditas)
+    assert not [p for p in j.contas.p.pedidos if p[0] == "arquivo"]
+    gravacao = guardado["g"].parar()               # o que a thread faria
+    guardado["depois"](gravacao, None)             # volta para a janela
+    pedido = [p for p in j.contas.p.pedidos if p[0] == "arquivo"][-1]
+    assert pedido[2] == m.VOZ
+
+
+def test_gravacao_rapida_longa_pode_ser_preparada_em_silencio(
+        j, monkeypatch, tmp_path):
+    from telezapp.midia.gravador import MICROFONE
+    _preparar_gravacao_rapida(j, monkeypatch, tmp_path)
+    monkeypatch.setattr(GravadorFalso, "decorrido", 460.0)
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    guardado = {}
+    monkeypatch.setattr(jm, "parar_em_segundo_plano",
+                        lambda g, depois: guardado.update(g=g, depois=depois))
+    j.cfg.set("falar_voz_preparando", False)
+    j._gravar_rapido(MICROFONE)
+    j._gravar_rapido(MICROFONE)
+    assert not [t for t in ditas if "Preparando a gravação" in t]
+    assert guardado                       # a conversao em segundo plano segue
+
+
+def test_gravacao_rapida_longa_que_falha_ao_converter_avisa(
+        j, monkeypatch, tmp_path):
+    from telezapp.midia.gravador import MICROFONE, ErroGravacao
+    _preparar_gravacao_rapida(j, monkeypatch, tmp_path)
+    monkeypatch.setattr(GravadorFalso, "decorrido", 300.0)
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    guardado = {}
+    monkeypatch.setattr(jm, "parar_em_segundo_plano",
+                        lambda g, depois: guardado.update(depois=depois))
+    j._gravar_rapido(MICROFONE)
+    j._gravar_rapido(MICROFONE)
+    guardado["depois"](None, ErroGravacao("Não consegui salvar a gravação."))
+    assert ditas[-1] == "Não consegui salvar a gravação."
+    assert not [p for p in j.contas.p.pedidos if p[0] == "arquivo"]
+
+
+def test_gravacao_rapida_longa_vai_para_a_conversa_onde_foi_parada(
+        j, monkeypatch, tmp_path):
+    from telezapp.midia.gravador import MICROFONE
+    _preparar_gravacao_rapida(j, monkeypatch, tmp_path)
+    monkeypatch.setattr(GravadorFalso, "decorrido", 200.0)
+    guardado = {}
+    monkeypatch.setattr(jm, "parar_em_segundo_plano",
+                        lambda g, depois: guardado.update(g=g, depois=depois))
+    j._gravar_rapido(MICROFONE)
+    parada_em = j.atual
+    j._gravar_rapido(MICROFONE)
+    j.atual = ("t1", "outra")                      # mudou enquanto convertia
+    abertas = []
+    j._abrir_conversa_de = lambda conv: abertas.append(conv)
+    guardado["depois"](guardado["g"].parar(), None)
+    assert abertas == [j.indice[parada_em]]
+
+
+def test_gravacao_curta_continua_saindo_na_hora(j, monkeypatch, tmp_path):
+    from telezapp.midia.gravador import MICROFONE
+    _preparar_gravacao_rapida(j, monkeypatch, tmp_path)           # 4 s
+    monkeypatch.setattr(jm, "parar_em_segundo_plano", lambda *a: (_ for _ in (
+    )).throw(AssertionError("nao devia ir para segundo plano")))
+    j._gravar_rapido(MICROFONE)
+    j._gravar_rapido(MICROFONE)
+    assert [p for p in j.contas.p.pedidos if p[0] == "arquivo"]
+
+
+def test_terceira_caixa_so_com_uma_conta_do_servico():
+    from telezapp.nucleo import pastas as pn
+    contas = [("t1", "telegram"), ("t2", "telegram"), ("w1", "whatsapp")]
+    assert pn.conta_unica("telegram", contas) is None
+    assert pn.conta_unica("conta:t2", contas) == "t2"
+    assert pn.conta_unica("whatsapp", contas) == "w1"
+
+
+def test_alt6_diz_por_que_a_caixa_de_pastas_nao_esta_disponivel(j):
+    ditas = []
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    j.filtro_conta = "todas"
+    j._ir_pasta()
+    assert "uma conta escolhida" in ditas[-1]
+    j._aplicar_filtros_personalizados({"ativo": True, "lista": [
+        {"id": "a", "nome": "Grupos", "contas": [], "tipos": ["grupos"]}]})
+    j._ir_pasta()
+    assert "personalizados" in ditas[-1]
+    assert j.cx_pasta.visivel is False
+
+
+def test_codigo_sem_conexao_refaz_a_conexao_e_gera_sozinho(j, monkeypatch):
+    """O WhatsApp so mantem o QR por uns 2 min e 40 s e depois fecha a
+    conexao: quem pede o codigo depois disso recebia 'websocket not connected'.
+    Agora a janela refaz a conexao e pede o codigo de novo no primeiro QR."""
+    class Sincrono:
+        def __init__(self, target=None, args=(), **k):
+            self.target = target
+
+        def start(self):
+            if "_tocar" not in getattr(self.target, "__name__", ""):
+                self.target()
+    monkeypatch.setattr(jm.threading, "Thread", Sincrono)
+    j.adicionar_conta("whatsapp")
+    dlg = j.pareamentos["w-nova"]
+    dlg._ir_para("codigo")
+    dlg.telefone.SetValue("+351 91 727 1530")
+    dlg._gerar()
+    assert j.contas.p.pedidos[-1] == ("codigo", "+351917271530")
+    ditas = []
+    dlg.falar = j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    j.b.publicar(ev.PareamentoFalhou("w-nova", "sem_conexao"))
+    assert j.contas.reiniciadas == ["w-nova"]
+    assert any("tinha fechado" in t for t in ditas)
+    assert dlg.falhas == 0                    # nao conta como recusa
+    assert dlg.botao_gerar.IsEnabled()
+    antes = len(j.contas.p.pedidos)
+    j.b.publicar(ev.QrPareamento("w-nova", "2@novo"))   # a conexao voltou
+    assert j.contas.p.pedidos[antes:] == [("codigo", "+351917271530")]
+    assert not dlg.botao_gerar.IsEnabled()
+    assert dlg.codigo.GetValue() == "Gerando o código..."
+    assert any("Conexão refeita" in t for t in ditas)
+    # um QR seguinte nao pede o codigo outra vez
+    j.b.publicar(ev.QrPareamento("w-nova", "2@outro"))
+    assert len(j.contas.p.pedidos) == antes + 1
+
+
+def test_codigo_sem_conexao_desiste_depois_de_duas_reconexoes(j, monkeypatch):
+    class Sincrono:
+        def __init__(self, target=None, args=(), **k):
+            self.target = target
+
+        def start(self):
+            if "_tocar" not in getattr(self.target, "__name__", ""):
+                self.target()
+    monkeypatch.setattr(jm.threading, "Thread", Sincrono)
+    j.adicionar_conta("whatsapp")
+    dlg = j.pareamentos["w-nova"]
+    dlg._ir_para("codigo")
+    dlg.telefone.SetValue("+351 91 727 1530")
+    dlg._gerar()
+    ditas = []
+    dlg.falar = j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    for _ in range(3):
+        j.b.publicar(ev.PareamentoFalhou("w-nova", "sem_conexao"))
+    assert len(j.contas.reiniciadas) == 2
+    assert "Não consegui reconectar" in ditas[-1]
+
+
+def test_qr_vencido_pede_outro_sem_contar_como_recusa(j, monkeypatch):
+    class Sincrono:
+        def __init__(self, target=None, args=(), **k):
+            self.target = target
+
+        def start(self):
+            if "_tocar" not in getattr(self.target, "__name__", ""):
+                self.target()
+    monkeypatch.setattr(jm.threading, "Thread", Sincrono)
+    j.adicionar_conta("whatsapp")
+    dlg = j.pareamentos["w-nova"]
+    dlg._ir_para("qr")
+    ditas = []
+    dlg.falar = j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    j.b.publicar(ev.PareamentoFalhou("w-nova", "qr_expirou"))
+    assert j.contas.reiniciadas == ["w-nova"] and dlg.falhas == 0
+    assert any("QR Code venceu" in t for t in ditas)
+    for _ in range(4):
+        j.b.publicar(ev.PareamentoFalhou("w-nova", "qr_expirou"))
+    assert len(j.contas.reiniciadas) == 5
+    j.b.publicar(ev.PareamentoFalhou("w-nova", "qr_expirou"))   # a sexta
+    assert len(j.contas.reiniciadas) == 5
+    assert "venceu várias vezes" in ditas[-1]
+
+
+def test_qr_vencido_com_codigo_ja_gerado_nao_mexe_na_conexao(j, monkeypatch):
+    class Sincrono:
+        def __init__(self, target=None, args=(), **k):
+            self.target = target
+
+        def start(self):
+            if "_tocar" not in getattr(self.target, "__name__", ""):
+                self.target()
+    monkeypatch.setattr(jm.threading, "Thread", Sincrono)
+    j.adicionar_conta("whatsapp")
+    dlg = j.pareamentos["w-nova"]
+    dlg._ir_para("codigo")
+    dlg.telefone.SetValue("+55 51 99999 8888")
+    dlg._gerar()
+    j.b.publicar(ev.PareamentoFalhou("w-nova", "qr_expirou"))
+    assert not hasattr(j.contas, "reiniciadas")
+
+
+def test_qr_vencido_na_tela_do_codigo_refaz_em_silencio(j, monkeypatch):
+    class Sincrono:
+        def __init__(self, target=None, args=(), **k):
+            self.target = target
+
+        def start(self):
+            if "_tocar" not in getattr(self.target, "__name__", ""):
+                self.target()
+    monkeypatch.setattr(jm.threading, "Thread", Sincrono)
+    j.adicionar_conta("whatsapp")
+    dlg = j.pareamentos["w-nova"]
+    dlg._ir_para("codigo")
+    ditas = []
+    dlg.falar = j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    j.b.publicar(ev.PareamentoFalhou("w-nova", "qr_expirou"))
+    assert j.contas.reiniciadas == ["w-nova"]
+    assert not ditas                    # nao interrompe quem esta digitando
+
+
+def test_em_chamada_cala_aviso_de_mensagem_nova_so_com_a_opcao(j, monkeypatch):
+    from telezapp.nucleo import chamadas as ch_
+    j._fechar_conversa()
+    conv = j.indice[("t1", "20")]
+    sons, ditas = [], []
+    monkeypatch.setattr(jm, "bipe", lambda n, **k: sons.append(n))
+    j.fala.falar = lambda t, interromper=False: ditas.append(t)
+    j.cfg.set("falar_novas_outras_conversas", True)
+    j.IsActive = lambda: True
+    j.chamada = ch_.Chamada("t1", "20", "Ana", True, ch_.EM_CHAMADA)
+    j.cfg.set("calar_avisos_em_chamada", False)       # padrao: nao cala
+    a = msg("21", "chamada, opcao desligada", conversa="20")
+    a.minha = False
+    j._ev_nova(ev.MensagemNova(a, conv))
+    assert sons and ditas
+    sons.clear()
+    ditas.clear()
+    j.cfg.set("calar_avisos_em_chamada", True)
+    b = msg("22", "em chamada, opcao ligada", conversa="20")
+    b.minha = False
+    j._ev_nova(ev.MensagemNova(b, conv))
+    assert sons == [] and ditas == []
+    j.chamada.estado = ch_.TOCANDO                    # tocando: ainda avisa
+    c = msg("23", "tocando", conversa="20")
+    c.minha = False
+    j._ev_nova(ev.MensagemNova(c, conv))
+    assert sons and ditas
+
+
+class _ProvedorQueEncaminha:
+    PODE_ENCAMINHAR_ORIGINAL = True
+
+    def __init__(self, conta_id):
+        self.conta = type("C", (), {"id": conta_id})()
+        self.feitos = []
+
+    def encaminhar_original(self, cid, origem, msg_id):
+        self.feitos.append(("original", cid, origem, msg_id))
+
+    def enviar_texto(self, cid, texto, resposta_a="", mencoes=None,
+                     encaminhada=False):
+        self.feitos.append(("texto", cid, texto, encaminhada))
+
+
+def test_rotulo_encaminhada_e_opcao_ligada_de_fabrica(j):
+    assert j.cfg.get("rotulo_encaminhada") is True
+
+
+def test_encaminhar_no_telegram_da_mesma_conta_usa_o_encaminhamento_do_servico(j):
+    from telezapp.nucleo import encaminhar as enc
+    p = _ProvedorQueEncaminha("t1")
+    item = enc.Item("texto", "oi", origem=("t1", "50", "7"))
+    assert j._enviar_um_item(p, "60", item) == ("ok", None)
+    assert p.feitos == [("original", "60", "50", "7")]
+    # outra conta, ou sem origem: reenvia o conteudo, com o rotulo
+    p.feitos.clear()
+    j._enviar_um_item(p, "60", enc.Item("texto", "oi", origem=("t2", "5", "1")))
+    assert p.feitos == [("texto", "60", "oi", True)]
+
+
+def test_encaminhar_sem_a_opcao_reenvia_sem_rotulo(j):
+    from telezapp.nucleo import encaminhar as enc
+    j.cfg.set("rotulo_encaminhada", False)
+    p = _ProvedorQueEncaminha("t1")
+    j._enviar_um_item(p, "60", enc.Item("texto", "oi", origem=("t1", "50", "7")))
+    assert p.feitos == [("texto", "60", "oi", False)]

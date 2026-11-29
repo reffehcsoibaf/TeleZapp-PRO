@@ -53,6 +53,24 @@ def test_acao_do_som(tmp_path):
     fala.definir_sons({})
 
 
+def test_limite_do_topo_toca_o_som_da_casa_espelhado(monkeypatch, tmp_path):
+    import numpy as np
+    dados = np.array([[1.0, 0.0], [0.5, 0.25]], dtype=np.float32)
+    tocados = []
+    monkeypatch.setattr(fala, "_indice_dos_avisos", lambda: None)
+    monkeypatch.setattr(fala, "_ler_som", lambda c, s: (dados, 44100))
+    monkeypatch.setattr(fala, "_tocar_pelo_fluxo",
+                        lambda d, t, disp=None: tocados.append(d.copy()))
+    monkeypatch.setattr(fala, "_pre_carregados", {})
+    arq = str(tmp_path / "x.ogg")
+    open(arq, "wb").close()
+    fala._tocar_arquivo("limite_da_lista", arq, True)
+    fala._tocar_arquivo("limite_da_lista", arq, False)
+    assert tocados[0].tolist() == [[0.0, 1.0], [0.25, 0.5]]   # espelhado
+    assert tocados[1].tolist() == dados.tolist()              # como esta
+    assert dados.tolist() == [[1.0, 0.0], [0.5, 0.25]]        # original intacto
+
+
 def test_arquivo_de_som_toca_pelo_fluxo(tmp_path, monkeypatch):
     tocados = []
     monkeypatch.setattr(fala, "_indice_dos_avisos", lambda: None)
@@ -227,6 +245,22 @@ def test_tom_de_chamada_do_eua_junta_as_duas_frequencias():
     assert np.abs(onda).max() <= 0.31
 
 
+def test_duracao_do_som_para_repetir_o_toque(tmp_path):
+    assert fala.duracao_do_som("toque") == pytest.approx(0.48)
+    assert fala.duracao_do_som("chamando") == pytest.approx(1.0)
+    fala.definir_tom_de_chamada("eua")
+    assert fala.duracao_do_som("chamando") == pytest.approx(2.0)
+    fala.definir_tom_de_chamada("europa")
+    longo = wav(tmp_path / "toque.wav", segundos=4, taxa=8000)
+    curto = wav(tmp_path / "toque_whatsapp.wav", segundos=2, taxa=8000)
+    fala.definir_sons({"toque": longo, "toque_whatsapp": curto})
+    assert fala.duracao_do_som("toque") == pytest.approx(4.0)
+    assert fala.duracao_do_som("toque", "whatsapp") == pytest.approx(2.0)
+    fala.definir_sons({"toque": "desligado"})
+    assert fala.duracao_do_som("toque") == 0.0
+    fala.definir_sons({})
+
+
 def test_chamando_nao_e_mais_um_evento_de_som_do_pacote():
     assert "chamando" not in {n for n, _, _ in config.EVENTOS_SOM}
 
@@ -375,6 +409,49 @@ def test_fluxo_dos_avisos_abre_uma_vez_e_troca_o_som(monkeypatch):
     assert fabrica.fluxos[1].parado and fabrica.fluxos[1].fechado
 
 
+def test_sem_cortar_corta_ou_mistura_os_avisos(monkeypatch):
+    import numpy as np
+    fabrica = _SaidaFalsa()
+    monkeypatch.setitem(sys.modules, "sounddevice",
+                        types.SimpleNamespace(OutputStream=fabrica))
+    canais = fala.CANAIS_DOS_AVISOS
+
+    def som(valor, n=6):
+        return np.full((n, canais), valor, dtype="float32")
+
+    # Desligada (padrao): o aviso novo corta o que ainda estava tocando.
+    monkeypatch.setattr(fala, "_sem_cortar", False)
+    saida = fala._SaidaDosAvisos()
+    saida.tocar(som(0.5), fala.TAXA_DOS_AVISOS)
+    saida.tocar(som(0.4, 4), fala.TAXA_DOS_AVISOS)
+    assert not saida._misturas
+    bloco = np.zeros((4, canais), dtype="float32")
+    fabrica.fluxos[0].callback(bloco, 4, None, None)
+    assert np.array_equal(bloco, som(0.4, 4))
+    assert saida._dados is None
+
+    # Ligada: os avisos se somam, continuam no buffer seguinte e nao estouram.
+    monkeypatch.setattr(fala, "_sem_cortar", True)
+    saida = fala._SaidaDosAvisos()
+    saida.tocar(som(0.9), fala.TAXA_DOS_AVISOS)
+    saida.tocar(som(0.9), fala.TAXA_DOS_AVISOS)
+    assert len(saida._misturas) == 2
+    bloco = np.zeros((4, canais), dtype="float32")
+    fabrica.fluxos[1].callback(bloco, 4, None, None)
+    assert np.array_equal(bloco, np.ones((4, canais), dtype="float32"))
+    bloco = np.zeros((4, canais), dtype="float32")
+    fabrica.fluxos[1].callback(bloco, 4, None, None)
+    assert np.array_equal(bloco[:2], np.ones((2, canais), dtype="float32"))
+    assert not bloco[2:].any() and not saida._misturas
+
+    # Trocar de modo larga o que ficou pelo caminho.
+    saida.tocar(som(0.5), fala.TAXA_DOS_AVISOS)
+    assert saida._misturas
+    monkeypatch.setattr(fala, "_saida", saida)
+    fala.definir_sem_cortar(False)
+    assert not saida._misturas and fala._sem_cortar is False
+
+
 def test_callback_do_fluxo_entrega_o_som_e_depois_silencio(monkeypatch):
     import numpy as np
     fabrica = _SaidaFalsa()
@@ -484,3 +561,12 @@ def test_mensagem_individual_e_o_nome_na_tela_de_sons_e_no_filtro():
     assert ("pessoais", "Individuais") in m.FILTROS_TIPO   # a chave nao mudou
     assert not any("pessoal" in r or "pessoais" in r.lower()
                    for r in rotulos.values())
+
+
+def test_limite_da_lista_sem_som_escolhido_toca_o_arquivo_estereo_da_casa():
+    from telezapp.acessibilidade import fala
+    acao, caminho = fala.acao_do_som("limite_da_lista", fala.BIP)
+    assert acao == "arquivo" and caminho.endswith("limite_da_lista.ogg")
+    # desligado continua desligado; outros eventos seguem no bip
+    assert fala.acao_do_som("limite_da_lista", "desligado")[0] == "nenhum"
+    assert fala.acao_do_som("enviada", fala.BIP)[0] == "padrao"

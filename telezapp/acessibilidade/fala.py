@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Fábio Scheffer Moraes
-"""Fala direta pelo NVDA e sons curtos.
+"""Fala direta pelo NVDA ou pelo JAWS e sons curtos.
 
-Usa a DLL nvdaControllerClient que vem no pacote accessible-output2,
-carregada por ctypes (sem importar o pacote). Sem NVDA ou sem a DLL, a fala
-fica desligada e o motivo vai para o log.
+NVDA: a DLL nvdaControllerClient que vem no pacote accessible-output2,
+carregada por ctypes (sem importar o pacote).
+JAWS: o objeto COM FreedomSci.JawsApi, pelo comtypes. Só é criado se a janela
+do JAWS (classe JFWUI2; o título varia com a edição) existir, para não acordar o JAWS à toa.
+O leitor é escolhido a cada fala (a pessoa pode trocar de leitor com o app
+aberto). Sem nenhum dos dois, a fala fica desligada e o motivo vai para o log.
 """
 import atexit
 import ctypes
@@ -25,8 +28,11 @@ log = logging.getLogger("telezapp.fala")
 
 class Fala:
     def __init__(self):
-        self.lib = None
+        self.lib = None          # DLL do NVDA
         self.motivo = ""
+        self._jaws_local = threading.local()   # um objeto COM por thread
+        self._jaws_motivo = ""
+        self.leitor = ""         # "nvda" ou "jaws": o da ultima fala
         self._carregar()
 
     def _carregar(self):
@@ -49,9 +55,10 @@ class Fala:
             self.motivo = "erro ao carregar a DLL: %r" % e
         finally:
             if self.motivo:
-                log.info("fala direta indisponível: %s", self.motivo)
+                log.info("fala direta pelo NVDA indisponível: %s", self.motivo)
 
-    def ativa(self):
+    # ---- NVDA
+    def _nvda_ativo(self):
         if self.lib is None:
             return False
         try:
@@ -59,15 +66,71 @@ class Fala:
         except Exception:
             return False
 
-    def falar(self, texto, interromper=False):
-        if not texto or not self.ativa():
-            return False
+    # ---- JAWS
+    @staticmethod
+    def _jaws_rodando():
         try:
-            if interromper:
-                self.lib.nvdaController_cancelSpeech()
-            return self.lib.nvdaController_speakText(texto) == 0
+            return bool(ctypes.windll.user32.FindWindowW("JFWUI2", None))
+        except Exception:
+            return False
+
+    def _jaws(self):
+        """O objeto COM do JAWS desta thread, ou None."""
+        if not self._jaws_rodando():
+            return None
+        obj = getattr(self._jaws_local, "obj", None)
+        if obj is not None:
+            return obj
+        try:
+            import comtypes
+            import comtypes.client
+            try:
+                comtypes.CoInitialize()   # threads fora da principal
+            except OSError:
+                pass
+            obj = comtypes.client.CreateObject("FreedomSci.JawsApi",
+                                               dynamic=True)
+        except Exception as e:
+            motivo = "erro ao ligar ao JAWS: %r" % e
+            if motivo != self._jaws_motivo:   # so registra quando muda
+                self._jaws_motivo = motivo
+                log.info("fala pelo JAWS indisponível: %s", motivo)
+            return None
+        self._jaws_local.obj = obj
+        return obj
+
+    def _leitor_ativo(self):
+        """("nvda", None) ou ("jaws", objeto) ou (None, None)."""
+        if self._nvda_ativo():
+            return "nvda", None
+        obj = self._jaws()
+        if obj is not None:
+            return "jaws", obj
+        return None, None
+
+    def ativa(self):
+        return self._leitor_ativo()[0] is not None
+
+    def falar(self, texto, interromper=False):
+        if not texto:
+            return False
+        leitor, obj = self._leitor_ativo()
+        if leitor is None:
+            return False
+        if leitor != self.leitor:
+            self.leitor = leitor
+            log.info("fala pelo %s", leitor.upper())
+        try:
+            if leitor == "nvda":
+                if interromper:
+                    self.lib.nvdaController_cancelSpeech()
+                return self.lib.nvdaController_speakText(texto) == 0
+            # os espacos no comeco evitam que o JAWS corte o inicio da frase
+            return bool(obj.SayString("      %s" % texto, bool(interromper)))
         except Exception as e:
             log.warning("erro ao falar: %r", e)
+            if leitor == "jaws":
+                self._jaws_local.obj = None   # tenta ligar de novo na proxima
             return False
 
 
@@ -75,6 +138,18 @@ class Fala:
 # "desligado" ou o caminho de um arquivo de som
 _sons = {}
 LIMITE_SEGUNDOS_ARQUIVO = 15
+
+# Ligado em Configuracoes, Sons: um aviso novo nao corta o que ainda esta
+# tocando; os sons sao misturados na saida dos avisos.
+_sem_cortar = False
+
+
+def definir_sem_cortar(valor):
+    """Escolhe se avisos que chegam juntos tocam ao mesmo tempo."""
+    global _sem_cortar
+    _sem_cortar = bool(valor)
+    if _saida is not None:
+        _saida.limpar_misturas()
 
 
 # Eventos que, no som padrao, tocam o mesmo som de outro (e acompanham a
@@ -117,6 +192,9 @@ TONS_DE_CHAMADA = {
 TOM_DE_CHAMADA_PADRAO = "europa"
 _tom_de_chamada = TOM_DE_CHAMADA_PADRAO
 INTERVALO_TOQUE_MS = 3000        # o toque de quem recebe repete mais rapido
+# Um toque escolhido pelo usuario pode ser mais longo que os bips: espera o
+# som terminar e ainda da essa pausa antes de repetir.
+PAUSA_ENTRE_TOQUES_MS = 40
 
 
 def tom_padrao(tipo):
@@ -240,21 +318,45 @@ def acao_do_som(tipo, valor=None):
     if valor == "desligado":
         return "nenhum", ""
     if valor == BIP:
-        return "padrao", ""
+        fixo = _som_fixo_da_casa(tipo)
+        return ("arquivo", fixo) if fixo else ("padrao", "")
     caminho = caminho_do_som(valor)
     if caminho and os.path.isfile(caminho):
         return "arquivo", caminho
     if not valor and tipo in HERDA:
         return acao_do_som(HERDA[tipo])        # acompanha o outro evento
+    fixo = _som_fixo_da_casa(tipo)
+    if fixo:
+        return "arquivo", fixo
     return "padrao", ""       # sem som escolhido ou arquivo que sumiu
 
 
-def bipe(tipo="nova", valor=None, servico=""):
+# Eventos que, sem som escolhido (o pacote Padrao: bips do sistema), tocam o
+# arquivo estereo que vem com o programa em vez do bip mono: o toque grave de
+# fim de lista soa melhor assim (pedido dele, 23/11).
+EVENTOS_COM_SOM_FIXO = ("limite_da_lista",)
+
+
+def _som_fixo_da_casa(tipo):
+    """O arquivo da casa para o evento, ou "" se ele nao tem um som fixo."""
+    if tipo not in EVENTOS_COM_SOM_FIXO:
+        return ""
+    try:
+        from telezapp.nucleo import pacotes_de_som
+        caminho = os.path.join(pacotes_de_som.PASTA_TELEZAPP, tipo + ".ogg")
+    except Exception:
+        return ""
+    return caminho if os.path.isfile(caminho) else ""
+
+
+def bipe(tipo="nova", valor=None, servico="", topo=False):
     """Sons curtos: nova (mensagem recebida), enviada, erro, pronto
     (codigo ou QR pronto), atualizado (QR trocado), conectado e, nas
     chamadas, toque, chamando e desligada. Cada um pode ser desligado ou
     trocado por um arquivo de som (opcoes som_*). Tocam numa thread a parte
-    para nao travar a janela."""
+    para nao travar a janela. `topo` so vale para limite_da_lista: bateu no
+    comeco da lista, entao o som da casa toca espelhado (pende para a
+    direita; o do fim da lista pende para a esquerda)."""
     if tipo == "chamando":
         tocar_tom_de_chamada()
         return
@@ -264,7 +366,10 @@ def bipe(tipo="nova", valor=None, servico=""):
     if acao == "nenhum":
         return
     if acao == "arquivo":
-        threading.Thread(target=_tocar_arquivo, args=(tipo, caminho),
+        espelhar = topo and os.path.basename(caminho).lower().startswith(
+            "limite_da_lista.")
+        threading.Thread(target=_tocar_arquivo,
+                         args=(tipo, caminho, espelhar),
                          daemon=True).start()
         return
     if winsound is None and _indice_dos_avisos() is None:
@@ -273,15 +378,22 @@ def bipe(tipo="nova", valor=None, servico=""):
                      daemon=True).start()
 
 
-def _tocar_arquivo(tipo, caminho):
+def _tocar_arquivo(tipo, caminho, espelhar=False):
     """Toca o arquivo de som (as primeiras LIMITE_SEGUNDOS_ARQUIVO); se nao
-    der, cai no som padrao do evento."""
+    der, cai no som padrao do evento. `espelhar` troca os canais esquerdo e
+    direito (som estereo)."""
     try:
         guardado = _pre_carregados.get(caminho)
         if guardado is not None and guardado[0] == os.path.getmtime(caminho):
             _, dados, taxa = guardado
         else:
             dados, taxa = _ler_som(caminho, LIMITE_SEGUNDOS_ARQUIVO)
+            if tipo in EVENTOS_COM_SOM_FIXO:     # curto: fica na memoria
+                _pre_carregados[caminho] = (os.path.getmtime(caminho),
+                                            dados, taxa)
+        if espelhar and getattr(dados, "ndim", 1) == 2 and \
+                dados.shape[1] == 2:
+            dados = dados[:, ::-1].copy()
         # o fluxo dos avisos fica aberto: tocar so troca as amostras (abrir o
         # dispositivo a cada som era o que atrasava a reproducao)
         _tocar_pelo_fluxo(dados, taxa, _indice_dos_avisos())
@@ -319,6 +431,26 @@ NOTAS = {
 }
 NOTAS_PADRAO = ((300, 200),)
 TAXA_SINTETICA = 44100
+
+
+def duracao_do_som(tipo, servico=""):
+    """Segundos que o som escolhido para `tipo` dura (0 se desligado). O
+    toque repetido espera esse tempo antes de tocar de novo."""
+    if tipo == "chamando":
+        return TONS_DE_CHAMADA[_tom_de_chamada][1] / 1000.0
+    if servico:
+        tipo = tipo_do_servico(tipo, servico)
+    acao, caminho = acao_do_som(tipo)
+    if acao == "nenhum":
+        return 0.0
+    if acao == "arquivo":
+        try:
+            import soundfile as sf
+            return min(sf.info(caminho).duration, LIMITE_SEGUNDOS_ARQUIVO)
+        except Exception:
+            return 0.0
+    notas = NOTAS.get(tom_padrao(tipo), NOTAS_PADRAO)
+    return sum(ms for _, ms in notas) / 1000.0
 
 
 def _indice_dos_avisos():
@@ -407,12 +539,29 @@ class _SaidaDosAvisos:
         self._dispositivo = None
         self._dados = None
         self._pos = 0
+        self._misturas = []                    # sons simultaneos: (dados, pos)
         self._ocioso = None                    # temporizador do fechamento
         self._ultimo = 0.0                     # quando tocou pela ultima vez
         self._agora = time.monotonic
 
     def _callback(self, outdata, frames, tempo, status):
         with self._trava_dados:
+            if _sem_cortar:
+                # varios avisos ao mesmo tempo: soma as amostras de cada um
+                outdata.fill(0)
+                if not self._misturas:
+                    return
+                vivas = []
+                for dados, pos in self._misturas:
+                    n = min(frames, len(dados) - pos)
+                    if n:
+                        outdata[:n] += dados[pos:pos + n]
+                        pos += n
+                    if pos < len(dados):
+                        vivas.append((dados, pos))
+                self._misturas = vivas
+                outdata.clip(-1.0, 1.0, out=outdata)
+                return
             dados, pos = self._dados, self._pos
             if dados is None or pos >= len(dados):
                 outdata.fill(0)
@@ -467,13 +616,25 @@ class _SaidaDosAvisos:
             if self._fluxo is None or self._dispositivo != dispositivo:
                 with self._trava_dados:
                     self._dados = None
+                    self._misturas = []
                 self._fechar()
                 self._fluxo = self._abrir(dispositivo)
                 self._dispositivo = dispositivo
             with self._trava_dados:
-                self._dados, self._pos = dados, 0
+                if _sem_cortar:
+                    self._misturas.append((dados, 0))
+                    self._dados = None
+                else:
+                    self._misturas = []
+                    self._dados, self._pos = dados, 0
             self._ultimo = self._agora()
             self._armar_fechamento()
+
+    def limpar_misturas(self):
+        """Troca de modo sem deixar som antigo preso na saida."""
+        with self._trava_dados:
+            self._dados = None
+            self._misturas = []
 
     def _armar_fechamento(self):
         """(Re)arma o fechamento do fluxo para daqui a TEMPO_OCIOSO s."""
@@ -493,7 +654,7 @@ class _SaidaDosAvisos:
             if self._agora() - self._ultimo < TEMPO_OCIOSO_DOS_AVISOS_S:
                 return                         # tocou de novo: outro timer
             with self._trava_dados:
-                if self._dados is not None:
+                if self._dados is not None or self._misturas:
                     return                     # ainda tocando
             self._fechar()
 
@@ -504,6 +665,7 @@ class _SaidaDosAvisos:
         with self._trava:
             with self._trava_dados:
                 self._dados = None
+                self._misturas = []
             self._fechar()
 
 

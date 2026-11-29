@@ -28,9 +28,10 @@ def som(pasta, nome):
 
 
 def test_pacotes_da_casa_e_personalizados_listados(dados):
-    casa = [("padrao", "Padrão: bips do sistema"), ("telezapp", "TeleZapp PRO"),
+    casa = [("diversos", "Padrão"), ("telezapp", "TeleZapp PRO"),
             ("cristal", "Cristal"), ("marimba", "Marimba"),
-            ("retro", "Retrô"), ("suave", "Suave")]
+            ("retro", "Retrô"), ("suave", "Suave"),
+            ("padrao", "Bips do sistema")]
     assert pk.listar() == casa
     pacote_id, erro = pk.criar("  Meu   pacote ")
     assert (pacote_id, erro) == ("p:Meu pacote", "")
@@ -53,6 +54,14 @@ def test_pacotes_da_casa_trazem_um_arquivo_por_evento(dados):
                 continue          # seguem o evento comum, sem arquivo
             assert os.path.isfile(pk.arquivo_do_evento(pacote, evento)), (
                 pacote, evento)
+
+
+def test_pacote_diversos_da_casa_tem_so_alguns_sons(dados):
+    assert pk.da_casa("diversos") and not pk.editavel("diversos")
+    assert pk.arquivo_do_evento("diversos", "nova")
+    assert pk.arquivo_do_evento("diversos", "toque")
+    assert not pk.arquivo_do_evento("diversos", "gravando")   # cai no bip
+    assert pk.valor_do_evento("diversos", "gravando") == pk.BIP
 
 
 def test_arquivos_da_pasta_lista_so_os_sons_do_pacote(dados):
@@ -105,6 +114,8 @@ def test_mapa_de_cada_pacote_para_o_modulo_de_sons(dados):
 
 def test_estado_da_tela_so_vai_ao_disco_ao_aplicar(dados):
     cfg = config.Config()
+    assert cfg.get("pacote_de_sons") == "diversos"      # padrao de fabrica
+    cfg.dados["pacote_de_sons"] = "padrao"
     est = ModeloConfiguracoes(cfg).sons
     assert est.ativo == "padrao"
     # pacotes da casa: eventos podem ser desativados, sem escolher arquivo
@@ -142,9 +153,9 @@ def test_estado_da_tela_so_vai_ao_disco_ao_aplicar(dados):
     est2 = ModeloConfiguracoes(cfg).sons
     est2.ativo = "p:Meu"
     assert est2.excluir("padrao") != "" and est2.excluir("telezapp") != ""
-    assert est2.excluir("p:Meu") == "" and est2.ativo == "padrao"
+    assert est2.excluir("p:Meu") == "" and est2.ativo == "diversos"
     assert os.path.isdir(os.path.dirname(esperado))     # ainda la
-    assert est2.aplicar()["ativo"] == "padrao"
+    assert est2.aplicar()["ativo"] == "diversos"
     assert not os.path.exists(os.path.dirname(esperado))
 
 
@@ -176,7 +187,7 @@ def test_quem_escolhia_um_som_por_evento_ganha_o_pacote_personalizado(dados):
     cfg2 = config.Config(str(dados / "outro.json"))
     cfg2.dados["pacote_de_sons"] = "personalizado"
     pk.migrar_antigos(cfg2)
-    assert cfg2.get("pacote_de_sons") == "padrao"
+    assert cfg2.get("pacote_de_sons") == "diversos"
     assert [i for i, _ in pk.listar()].count("p:Personalizado") == 1
 
 

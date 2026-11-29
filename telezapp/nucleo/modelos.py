@@ -215,11 +215,14 @@ def extras_de(msg):
             "acoes": list(dados.get("acoes") or []),
             "original": dados.get("original") or "",
             "editada": bool(dados.get("editada")),
+            "encaminhada": bool(dados.get("encaminhada")),
             "apagada": bool(dados.get("apagada")),
             "apagada_pelo_autor": bool(dados.get("apagada_pelo_autor")),
             "ouvida": bool(dados.get("ouvida")),
             "favorita": bool(dados.get("favorita")),
             "fixada": bool(dados.get("fixada")),
+            "comentavel": bool(dados.get("comentavel")),
+            "comentarios": int(dados.get("comentarios") or 0),
             "fixada_ate": dados.get("fixada_ate") or 0,
             "fixada_em": dados.get("fixada_em") or 0,
             "reacoes": list(dados.get("reacoes") or []),
@@ -246,6 +249,10 @@ def guardar_extras(msg, links=(), botoes=(), mencoes=(), acoes=(),
         dados["enquete"] = dict(extras_de(msg)["enquete"])
     if extras_de(msg)["citou_voce"]:
         dados["citou_voce"] = True
+    if extras_de(msg)["comentavel"]:
+        dados["comentavel"] = True
+        if extras_de(msg)["comentarios"]:
+            dados["comentarios"] = extras_de(msg)["comentarios"]
     if links:
         dados["links"] = [list(x) for x in links]
     if botoes:
@@ -306,10 +313,59 @@ def enquete_de(msg):
             "contagem": contagem, "total": bruta.get("total"),
             "meus": [i for i in bruta.get("meus") or []
                      if isinstance(i, int) and 0 <= i < len(opcoes)],
-            "encerrada": bool(bruta.get("encerrada")),
+            "encerrada": bool(bruta.get("encerrada")) or _prazo_vencido(
+                bruta.get("encerra_em")),
             "anonima": bool(bruta.get("anonima")),
             "ids": list(bruta.get("ids") or []),
-            "poll_id": str(bruta.get("poll_id") or "")}
+            "poll_id": str(bruta.get("poll_id") or ""),
+            # quiz (resposta certa), prazo, opcoes de quem participa e
+            # opcoes com imagem: so o WhatsApp manda
+            "quiz": bool(bruta.get("quiz")),
+            "correta": bruta.get("correta")
+            if isinstance(bruta.get("correta"), int)
+            and 0 <= bruta.get("correta") < len(opcoes) else None,
+            "encerra_em": _numero(bruta.get("encerra_em")),
+            "permite_adicionar": bool(bruta.get("permite_adicionar")),
+            "com_imagens": bool(bruta.get("com_imagens")),
+            # id que o servidor deu a enquete de canal (o voto precisa dele)
+            "servidor_id": int(_numero(bruta.get("servidor_id")))}
+
+
+def _numero(valor):
+    try:
+        return float(valor) if valor else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _prazo_vencido(prazo):
+    """True se a enquete tem prazo (segundos desde 1970) e ele ja passou."""
+    prazo = _numero(prazo)
+    return bool(prazo) and prazo <= time.time()
+
+
+def mostrar_resposta_certa(enq):
+    """Num quiz, a resposta certa so aparece depois que eu votei ou que a
+    enquete acabou (antes, estragaria o quiz)."""
+    return bool(enq["quiz"] and enq["correta"] is not None
+                and (enq["meus"] or enq["encerrada"]))
+
+
+def descricao_da_enquete(enq):
+    """Frases curtas sobre como a enquete funciona (vazio numa comum)."""
+    partes = []
+    if enq["quiz"]:
+        partes.append("Quiz: tem uma resposta certa")
+    if enq["anonima"]:
+        partes.append("Anônima: ninguém vê quem votou")
+    if enq["permite_adicionar"]:
+        partes.append("Dá para acrescentar opções")
+    if enq["com_imagens"]:
+        partes.append("As opções têm imagem")
+    if enq["encerra_em"] and not enq["encerrada"]:
+        partes.append("Encerra em " + time.strftime(
+            "%d/%m às %H:%M", time.localtime(enq["encerra_em"])))
+    return partes
 
 
 def contagens_da_enquete(enq):
@@ -336,9 +392,28 @@ def votantes_da_enquete(enq):
 
 def quem_votou_em(enq, posicao):
     """Nomes de quem votou na opcao (vazio nas enquetes anonimas)."""
+    if enq["anonima"]:
+        return []
     return [nome_a_mostrar(v["nome"]) or quem
             for quem, v in enq["votos"].items()
             if posicao in v["escolhas"]]
+
+
+def linhas_de_quem_votou(enq):
+    """Uma linha por quem votou: 'Nome: opção' (ou as opções escolhidas,
+    separadas por vírgula). Vazio nas anônimas ou sem ninguém ter votado."""
+    if enq["anonima"]:
+        return []
+    linhas = []
+    for quem, v in enq["votos"].items():
+        if not v["escolhas"]:
+            continue
+        nome = nome_a_mostrar(v["nome"]) or quem
+        opcoes = ", ".join(enq["opcoes"][i] for i in sorted(v["escolhas"])
+                           if 0 <= i < len(enq["opcoes"]))
+        if opcoes:
+            linhas.append("%s: %s" % (nome, opcoes))
+    return sorted(linhas, key=str.casefold)
 
 
 def resumo_enquete(msg):
@@ -348,7 +423,8 @@ def resumo_enquete(msg):
         return ""
     n = len(enq["opcoes"])
     votantes = votantes_da_enquete(enq)
-    partes = ["enquete" + (" encerrada" if enq["encerrada"] else "") + ": " +
+    partes = [("quiz" if enq["quiz"] else "enquete") +
+              (" encerrada" if enq["encerrada"] else "") + ": " +
               enq["pergunta"],
               "%d opções" % n,
               "nenhum voto" if votantes == 0 else
@@ -368,6 +444,8 @@ def linhas_da_enquete(enq):
         n = cont[i]
         pct = int(round(100.0 * n / votantes)) if votantes else 0
         extra = ", seu voto" if i in enq["meus"] else ""
+        if mostrar_resposta_certa(enq) and enq["correta"] == i:
+            extra += ", resposta certa"
         linhas.append("%s: %s (%d%%)%s" % (
             opcao, "nenhum voto" if n == 0 else "1 voto" if n == 1
             else "%d votos" % n, pct, extra))
@@ -599,7 +677,8 @@ def conteudo(m, com_estado=True):
     if m.tipo == DOCUMENTO:
         return _partes("documento", m.nome_arquivo, tam, legenda)
     if m.tipo == FIGURINHA:
-        return _partes("figurinha", m.texto)
+        # figurinha com audio (25/11): m.segundos vem do audio embutido
+        return _partes("figurinha", dur, m.texto)
     if m.tipo == AGUARDANDO:
         return ("mensagem ainda não recebida: o WhatsApp não entregou o "
                 "conteúdo, ela pode chegar depois")
@@ -632,8 +711,8 @@ def anuncio_reproducao(msg, velocidade="", proximo=False,
     `detalhado` falso: nada (texto vazio); o proprio audio e o aviso."""
     if not detalhado:
         return "Próximo áudio." if proximo else ""
-    coisa = {VOZ: "mensagem de voz", AUDIO: "áudio",
-             VIDEO: "vídeo"}.get(msg.tipo, "áudio")
+    coisa = {VOZ: "mensagem de voz", AUDIO: "áudio", VIDEO: "vídeo",
+             FIGURINHA: "áudio da figurinha"}.get(msg.tipo, "áudio")
     if msg.minha:
         o_que = "sua " + coisa if msg.tipo == VOZ else "seu " + coisa
     else:
@@ -797,8 +876,8 @@ LIMITE_IA_NA_LINHA = {"descricao": 0, "transcricao": 1000}
 # Ligado pela janela a partir da opcao `manter_apagadas`: o que o remetente
 # apaga para todos continua guardado aqui, so marcado.
 MANTER = {"apagadas": False,
-          # opcao `manter_apagadas_no_celular`: o que eu apago no WhatsApp do
-          # celular continua aqui
+          # opcao `manter_apagadas_no_celular`: o que eu apago direto no
+          # servico (celular, conta, outro aparelho) continua aqui
           "do_celular": False}
 
 
@@ -871,6 +950,8 @@ def formatar(m, estilo, anterior=None, agora=None, respondida=None,
 
     def bloco_marcas():
         texto = ""
+        if extras_de(m)["encaminhada"]:
+            texto = _juntar(texto, "(encaminhada)")
         if extras_de(m)["editada"]:
             texto = _juntar(texto, "(editada)")
         if extras_de(m)["apagada_pelo_autor"]:
@@ -879,6 +960,10 @@ def formatar(m, estilo, anterior=None, agora=None, respondida=None,
             texto = _juntar(texto, "(favorita)")
         if fixada_agora(m):
             texto = _juntar(texto, "(fixada)")
+        n_coment = extras_de(m)["comentarios"]
+        if n_coment:
+            texto = _juntar(texto, "(%d comentário%s)" % (
+                n_coment, "" if n_coment == 1 else "s"))
         if getattr(m, "expira", 0):
             texto = _juntar(texto, "(temporária)")
         return texto
@@ -1196,6 +1281,8 @@ def detalhes(m, nome_conversa, agora=None, recibos=None, nomes=None,
         "Tipo: %s" % nome_do_tipo(m),
     ]
     extras_m = extras_de(m)
+    if extras_m["encaminhada"]:
+        linhas.append("Encaminhada: sim")
     if extras_m["editada"]:
         linhas.append("Editada: sim")
     if extras_m["apagada"]:

@@ -48,7 +48,7 @@ NOMES_PARTES = dict(PARTES)
 PARTES_DE_OPCOES = ("configuracoes", "atalhos", "sons", "filtros")
 OPCOES_DE_PARTE = {"atalhos": ("atalhos", "mostrar_atalhos"),
                    "sons": ("pacote_de_sons", "sons_desativados",
-                            "sons_de_conversa"),
+                            "sons_de_conversa", "sons_sem_cortar"),
                    "filtros": ("filtros_personalizados",)}
 FORMATO = 2
 
@@ -99,7 +99,8 @@ class Manifesto:
 # ------------------------------------------------------------- opcoes
 # Preferencias fora de config.OPCOES que tambem vao (a ordem dos provedores
 # de IA e os modelos; as chaves so em backup com senha, ver CHAVES_IA)
-EXTRAS = ("ia_ordem", "ia_modelos", "pacote_de_sons", "sons_desativados",
+EXTRAS = ("ia_ordem", "ia_modelos", "ia_url_personalizada",
+          "pacote_de_sons", "sons_desativados",
           "sons_de_conversa",
           "atalhos", "lista_conversas", "lista_mensagens", "aviso_nova",
           "participantes_silenciados", "filtros_personalizados")
@@ -174,6 +175,10 @@ def opcoes_validas(lidas, partes=None):
         boas["ia_modelos"] = {p: v for p, v in modelos.items()
                               if p in catalogo.PROVEDORES
                               and isinstance(v, str)}
+    url_ia = lidas.get("ia_url_personalizada")
+    if isinstance(url_ia, str):
+        from telezapp.nucleo.ia import provedores as _prov
+        boas["ia_url_personalizada"] = _prov.endereco_valido(url_ia)
     pacote = lidas.get("pacote_de_sons")
     if isinstance(pacote, str) and (pacote in ("padrao", "telezapp") or
                                     pacote.startswith("p:")):
@@ -194,6 +199,10 @@ def opcoes_validas(lidas, partes=None):
         # lista de mensagens
         from telezapp.nucleo import lista_mensagens
         boas["lista_mensagens"] = lista_mensagens.do_estilo(lidas["estilo"])
+    aviso = lidas.get("aviso_nova")
+    if isinstance(aviso, dict):
+        from telezapp.nucleo import aviso_de_nova
+        boas["aviso_nova"] = aviso_de_nova.normalizar(aviso)
     if lidas.get("digitar_na_lista") == "campo":
         # backup antigo: a opcao unica virou uma escolha em cada lista
         from telezapp.nucleo import lista_conversas, lista_mensagens

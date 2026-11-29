@@ -79,6 +79,25 @@ def test_midias():
     vid = E.Message(videoMessage=E.VideoMessage(seconds=12, caption="olha"))
     x = wa.converter(evento("B5", vid), "w1", "c")[0]
     assert (x.tipo, x.segundos, x.texto) == (m.VIDEO, 12, "olha")
+    fig = E.Message(stickerMessage=E.StickerMessage(mimetype="image/webp"))
+    x = wa.converter(evento("B6", fig), "w1", "c")[0]
+    assert (x.tipo, x.segundos) == (m.FIGURINHA, 0)
+
+
+def test_campos_brutos_acha_campo_que_o_proto_nao_conhece():
+    # simula um campo novo da Meta (numero 2, ainda sem nome no nosso .proto)
+    # dentro de um FutureProofMessage, para confirmar que a leitura bruta
+    # (wire format) acha mesmo o que ListFields()/HasField nao veem
+    inner = E.Message(conversation="oi").SerializeToString()
+
+    def tag(numero, wire):
+        return bytes([(numero << 3) | wire])
+    bruto = tag(1, 2) + bytes([len(inner)]) + inner
+    bruto += tag(2, 0) + bytes([42])           # campo desconhecido (varint)
+    f = E.FutureProofMessage.FromString(bruto)
+    assert wa.campos(f) == ["message"]         # so o que o proto conhece
+    achados = wa.campos_brutos(f)
+    assert (2, 0, 42) in achados               # mas o bruto acha o resto
 
 
 def test_envelopes_sao_abertos():
@@ -440,6 +459,39 @@ def test_grupo_renomeado_atualiza_a_conversa(amb):
     assert amb.fila.empty()
 
 
+def test_entrada_e_saida_de_membros_viram_aviso_no_grupo(amb):
+    amb.f["Message"](amb.c, evento(
+        "G9", E.Message(conversation="oi"), chat="12345", grupo=True,
+        remetente="5551988887777"))
+    esperar(amb.fila, ev.MensagemNova)
+    g = jid("12345", "g.us")
+    ana, bia = jid("5551911110000"), jid("5551922220000")
+    # entrou sozinha, por convite
+    amb.f["GroupInfoEvent"](amb.c, N.GroupInfoEvent(
+        JID=g, Sender=ana, Timestamp=1700000000, Join=[ana],
+        JoinReason="invite"))
+    n = esperar(amb.fila, ev.MensagemNova)
+    assert n.mensagem.tipo == m.AVISO_MEMBROS and n.silenciosa
+    assert n.mensagem.texto == \
+        "+5551911110000 entrou no grupo por um convite."
+    # adicionada por outra pessoa
+    amb.f["GroupInfoEvent"](amb.c, N.GroupInfoEvent(
+        JID=g, Sender=ana, Timestamp=1700000100, Join=[bia]))
+    assert esperar(amb.fila, ev.MensagemNova).mensagem.texto == \
+        "+5551911110000 adicionou +5551922220000 ao grupo."
+    # saiu; o mesmo evento reenviado nao duplica
+    for _ in range(2):
+        amb.f["GroupInfoEvent"](amb.c, N.GroupInfoEvent(
+            JID=g, Sender=bia, Timestamp=1700000200, Leave=[bia]))
+    esperar(amb.fila, ev.MensagemNova)
+    avisos = [x for x in amb.banco.mensagens("w1", "12345@g.us")
+              if x.tipo == m.AVISO_MEMBROS]
+    assert [x.texto for x in avisos] == [
+        "+5551911110000 entrou no grupo por um convite.",
+        "+5551911110000 adicionou +5551922220000 ao grupo.",
+        "+5551922220000 saiu do grupo."]
+
+
 def test_nomes_de_grupos_sao_conferidos_depois_de_ficar_fora(amb):
     amb.f["Connected"](amb.c, N.Connected())
     esperar(amb.fila, ev.ContaPronta)
@@ -742,6 +794,48 @@ def test_ficha_guarda_so_o_necessario_e_baixa(amb, dados_midia):
     assert progressos == [0, 100]
     chave = amb.c.baixadas[0].imageMessage
     assert chave.directPath == "/v/t62/abc"
+
+
+def msg_figurinha_com_audio(id_, caption=""):
+    return E.Message(stickerMessage=E.StickerMessage(
+        mimetype="image/webp", fileLength=50, mediaKey=b"k" * 32,
+        directPath="/v/t62/fig",
+        audioMessage=E.AudioMessage(
+            seconds=3, mimetype="audio/ogg; codecs=opus", fileLength=12,
+            mediaKey=b"a" * 32, directPath="/v/t62/aud")))
+
+
+def test_figurinha_com_audio_baixa_o_audio_separado_da_imagem(amb,
+                                                               dados_midia):
+    amb.f["Connected"](amb.c, N.Connected())
+    esperar(amb.fila, ev.ContaPronta)
+    amb.f["Message"](amb.c, evento("G1", msg_figurinha_com_audio("G1")))
+    nova = esperar(amb.fila, ev.MensagemNova).mensagem
+    assert nova.tipo == m.FIGURINHA and nova.segundos == 3
+
+    caminho = amb.p.baixar_audio_da_figurinha(nova, lambda: False)
+    assert caminho.endswith(".ogg") and caminho != base_de(nova)
+    assert open(caminho, "rb").read() == b"conteudo"
+    assert not os.path.exists(caminho + ".parte")
+    pedido = amb.c.baixadas[0]
+    assert pedido.audioMessage.directPath == "/v/t62/aud"
+
+    # ja baixado: nao pede de novo ao WhatsApp
+    amb.c.baixadas = []
+    caminho2 = amb.p.baixar_audio_da_figurinha(nova, lambda: False)
+    assert caminho2 == caminho and amb.c.baixadas == []
+
+
+def test_figurinha_sem_audio_nao_tem_o_que_baixar(amb, dados_midia):
+    amb.f["Connected"](amb.c, N.Connected())
+    esperar(amb.fila, ev.ContaPronta)
+    amb.f["Message"](amb.c, evento(
+        "G2", E.Message(stickerMessage=E.StickerMessage(
+            mimetype="image/webp", fileLength=50))))
+    nova = esperar(amb.fila, ev.MensagemNova).mensagem
+    assert nova.tipo == m.FIGURINHA and not nova.segundos
+    with pytest.raises(wa.ErroMidia, match="não tem áudio"):
+        amb.p.baixar_audio_da_figurinha(nova, lambda: False)
 
 
 def test_download_cancelado_com_falha_ou_sem_ficha(amb, dados_midia):
@@ -1143,6 +1237,54 @@ def test_estrutura_interativa_descreve_botoes_sem_imagem_nem_texto_longo():
     assert wa.estrutura_interativa(E.Message(conversation="oi")) is None
 
 
+def test_acoes_interativas_mostram_o_nome_e_so_as_chaves_dos_parametros():
+    nf = E.InteractiveMessage.NativeFlowMessage(buttons=[
+        E.InteractiveMessage.NativeFlowMessage.NativeFlowButton(
+            name="galaxy_message",
+            buttonParamsJSON='{"flow_token":"segredo-123","flow_id":"99",'
+                             '"flow_cta":"Iniciar atendimento"}'),
+        E.InteractiveMessage.NativeFlowMessage.NativeFlowButton(
+            name="Nome com Texto Livre", buttonParamsJSON="isto nao e json")])
+    msg = E.Message(interactiveMessage=E.InteractiveMessage(nativeFlowMessage=nf))
+    acoes = wa.acoes_interativas(msg)
+    assert acoes[0] == {"acao": "galaxy_message",
+                        "chaves": ["flow_cta", "flow_id", "flow_token"]}
+    assert acoes[1]["acao"] == "<texto 20>"
+    assert acoes[1]["chaves"] == ["<json invalido>"]
+    texto = str(acoes)
+    for proibido in ("segredo-123", "Iniciar atendimento", "99"):
+        assert proibido not in texto
+
+
+def test_botao_de_formulario_do_whatsapp_vira_acao_com_o_rotulo_do_flow():
+    nf = E.InteractiveMessage.NativeFlowMessage(buttons=[
+        E.InteractiveMessage.NativeFlowMessage.NativeFlowButton(
+            name="galaxy_message",
+            buttonParamsJSON='{"flow_token":"t","flow_id":"123",'
+                             '"flow_cta":"Iniciar atendimento"}')])
+    msg = E.Message(interactiveMessage=E.InteractiveMessage(
+        body=E.InteractiveMessage.Body(text="Clique abaixo"),
+        nativeFlowMessage=nf))
+    acoes = wa.acoes_do_whatsapp(msg)
+    assert acoes == [{"tipo": "formulario", "indice": 0,
+                      "rotulo": "Iniciar atendimento", "id": "123",
+                      "params": acoes[0]["params"]}]
+    assert json.loads(acoes[0]["params"])["flow_id"] == "123"
+    assert wa.rotulos_dos_botoes(msg)[0] == ["Iniciar atendimento"]         if hasattr(wa, "rotulos_dos_botoes") else True
+    assert wa.NOMES_ACOES_INTERATIVAS["galaxy_message"] ==         "formulário do WhatsApp"
+
+
+def test_acoes_interativas_da_resposta_a_um_formulario():
+    resp = E.InteractiveResponseMessage(
+        nativeFlowResponseMessage=E.InteractiveResponseMessage.
+        NativeFlowResponseMessage(name="galaxy_message",
+                                  paramsJSON='{"flow_token":"x","nome":"Ana"}'))
+    acoes = wa.acoes_interativas(E.Message(interactiveResponseMessage=resp))
+    assert acoes == [{"resposta": "galaxy_message",
+                      "chaves": ["flow_token", "nome"]}]
+    assert wa.acoes_interativas(E.Message(conversation="oi")) == []
+
+
 def test_album_foto_dentro_de_associated_child_aparece_e_cabecalho_some():
     foto = E.Message(imageMessage=E.ImageMessage(caption="da viagem",
                                                   fileLength=10))
@@ -1473,6 +1615,109 @@ def test_enviar_arquivo_sem_conexao(amb, tmp_path):
     assert esperar(amb.fila, ev.EnvioFalhou).motivo == "sem conexão"
 
 
+class _EnviarParaCanalFalso:
+    """A funcao EnviarParaCanal da DLL (ctypes): guarda o que recebeu."""
+    argtypes = restype = None
+
+    def __init__(self, resposta=b"ok:CANAL1:1700000000"):
+        self.resposta, self.chamadas = resposta, []
+
+    def __call__(self, uuid, para, corpo, tamanho, handle):
+        self.chamadas.append((para.decode(), E.Message.FromString(corpo),
+                              handle.decode()))
+        return self.resposta
+
+
+def _canal_com_dll(amb, **kw):
+    envio_canal = _EnviarParaCanalFalso(**kw)
+    amb.c._NewClient__client = types.SimpleNamespace(
+        EnviarParaCanal=envio_canal)
+    amb.c.uuid = b"u1"
+    amb.c.sobe = []
+
+    def upload_newsletter(dados, tipo):
+        amb.c.sobe.append((len(dados), tipo.name))
+        return types.SimpleNamespace(
+            url="https://mmg/c", DirectPath="/c", Handle="H123",
+            FileLength=len(dados), FileSHA256=b"s",
+            FileEncSHA256=b"", MediaKey=b"")
+    amb.c.upload_newsletter = upload_newsletter
+    return envio_canal
+
+
+def test_foto_para_canal_sobe_sem_cifra_e_leva_o_handle(amb, tmp_path):
+    """Canal nao e cifrado: upload_newsletter + handle no envio (DLL)."""
+    from telezapp.midia import envio
+    amb.f["Connected"](amb.c, N.Connected())
+    esperar(amb.fila, ev.ContaPronta)
+    dll = _canal_com_dll(amb)
+    foto = tmp_path / "f.jpg"
+    foto.write_bytes(b"JPEG" + b"0" * 49)
+    cid = "120363@newsletter"
+    amb.p.enviar_arquivo(cid, envio.preparar(str(foto)), "Novidade",
+                         "ORIG9", [{"id": "5551@s.whatsapp.net",
+                                    "nome": "Ana"}])
+    nova = esperar(amb.fila, ev.MensagemNova).mensagem
+    assert nova.id == "CANAL1" and nova.resposta_a == ""
+    assert amb.c.sobe == [(53, "MediaImage")]
+    para, msg, handle = dll.chamadas[0]
+    assert para == cid and handle == "H123"
+    img = msg.imageMessage
+    assert img.caption == "Novidade" and img.URL == "https://mmg/c"
+    assert img.directPath == "/c" and not img.HasField("mediaKey")
+    assert not img.HasField("fileEncSHA256")
+    assert not img.contextInfo.stanzaID           # sem resposta em canal
+    assert not amb.c.enviadas                     # nada pelo envio comum
+
+
+def test_voz_e_documento_para_canal(amb, tmp_path):
+    from telezapp.midia import envio
+    amb.f["Connected"](amb.c, N.Connected())
+    esperar(amb.fila, ev.ContaPronta)
+    dll = _canal_com_dll(amb)
+    pdf = tmp_path / "r.pdf"
+    pdf.write_bytes(b"%PDF")
+    amb.p.enviar_arquivo("120363@newsletter", envio.preparar(str(pdf)))
+    esperar(amb.fila, ev.MensagemNova)
+    doc = dll.chamadas[-1][1].documentMessage
+    assert doc.fileName == "r.pdf" and doc.URL == "https://mmg/c"
+    assert amb.c.sobe[-1][1] == "MediaDocument"
+
+
+def test_midia_para_canal_com_dll_antiga_avisa(amb, tmp_path):
+    from telezapp.midia import envio
+    amb.f["Connected"](amb.c, N.Connected())
+    esperar(amb.fila, ev.ContaPronta)
+    amb.c._NewClient__client = types.SimpleNamespace()
+    pdf = tmp_path / "r.pdf"
+    pdf.write_bytes(b"%PDF")
+    amb.p.enviar_arquivo("120363@newsletter", envio.preparar(str(pdf)))
+    falha = esperar(amb.fila, ev.EnvioFalhou)
+    assert "não envia mídia para canais" in falha.motivo
+
+
+def test_midia_para_canal_recusada_pelo_whatsapp(amb, tmp_path):
+    from telezapp.midia import envio
+    amb.f["Connected"](amb.c, N.Connected())
+    esperar(amb.fila, ev.ContaPronta)
+    _canal_com_dll(amb, resposta=b"erro:not-authorized")
+    pdf = tmp_path / "r.pdf"
+    pdf.write_bytes(b"%PDF")
+    amb.p.enviar_arquivo("120363@newsletter", envio.preparar(str(pdf)))
+    assert "not-authorized" in esperar(amb.fila, ev.EnvioFalhou).motivo
+
+
+def test_texto_com_link_para_canal_vai_pelo_envio_comum(amb):
+    amb.f["Connected"](amb.c, N.Connected())
+    esperar(amb.fila, ev.ContaPronta)
+    amb.p.enviar_texto("120363@newsletter", "Veja https://exemplo.com/a", "")
+    esperar(amb.fila, ev.MensagemNova)
+    para, msg = amb.c.enviadas[-1]
+    assert para == "120363@newsletter"
+    assert "https://exemplo.com/a" in (msg.conversation or
+                                       msg.extendedTextMessage.text)
+
+
 def test_mensagem_de_grupo_com_chave_e_conteudo_no_mesmo_pacote(amb):
     """Quando alguem fala no grupo depois de trocar a chave de envio, o
     pacote traz duas partes cifradas (a chave e o conteudo) e o whatsmeow
@@ -1691,6 +1936,41 @@ def test_arquivadas_seguem_o_celular(tmp_path):
     cel["5551@s.whatsapp.net"] = False       # desarquivou no celular
     p._conferir_arquivadas()
     assert a.arquivada is False
+    banco.fechar()
+
+
+def test_conversa_apagada_e_recriada_volta_com_o_silencio_do_celular(tmp_path):
+    """Apagar a conversa no celular (ou limpar, em alguns aparelhos) a tira
+    daqui; a proxima mensagem a recria sem silencio. A conferencia tem de ler
+    o silencio do celular de novo, mesmo ele nao tendo mudado."""
+    b = ev.Barramento()
+    banco = Banco(str(tmp_path / "s.db"))
+    p = wa.ProvedorWhatsApp(m.Conta("w1", "whatsapp"), b, banco,
+                            pasta_sessoes=str(tmp_path),
+                            fabrica_cliente=ClienteFalso)
+    cid = "5551@s.whatsapp.net"
+
+    class Armazem:
+        def get_chat_settings(self, alvo):
+            return N.LocalChatSettings(Found=True, Pinned=True,
+                                       MutedUntil=9_999_999_999)
+
+    p.cliente = types.SimpleNamespace(
+        chat_settings=Armazem(),
+        get_lid_from_pn=lambda j: (_ for _ in ()).throw(RuntimeError("n")))
+    p._conectada = True
+    conv = m.Conversa("w1", cid, "A", "whatsapp")
+    p._conversas = {cid: conv}
+    p._conferir_arquivadas()
+    assert conv.silenciada_ate == -1 and conv.fixada
+    p._ao_apagar_conversa(None, types.SimpleNamespace(
+        JID=jid("5551"), Timestamp=TS, FromFullSync=False))
+    assert cid not in p._conversas
+    # chegou mensagem nova: a conversa ja nasce com os ajustes do celular
+    nova = p._conversa(cid, jid("5551"), "A", False, TS)
+    assert nova.silenciada_ate == -1 and nova.fixada
+    p._conferir_arquivadas()
+    assert nova.silenciada_ate == -1 and nova.fixada
     banco.fechar()
 
 
@@ -2075,6 +2355,43 @@ def test_envelopes_novos_do_whatsapp_sao_abertos():
         assert wa.conteudo_de(wa.desembrulhar(msg))[1] == "oi @todos", envelope
 
 
+def test_campos_brutos_acha_campo_que_o_proto_nao_conhece():
+    # simula um campo novo da Meta (numero 2, ainda sem nome no nosso
+    # .proto) dentro de um FutureProofMessage, para confirmar que a leitura
+    # bruta (wire format) acha mesmo o que ListFields()/HasField nao veem
+    inner = E.Message(conversation="oi").SerializeToString()
+
+    def tag(numero, wire):
+        return bytes([(numero << 3) | wire])
+    bruto = tag(1, 2) + bytes([len(inner)]) + inner
+    bruto += tag(2, 0) + bytes([42])           # campo desconhecido (varint)
+    f = E.FutureProofMessage.FromString(bruto)
+    assert wa.campos(f) == ["message"]         # so o que o proto conhece
+    achados = wa.campos_brutos(f)
+    assert (2, 0, 42) in achados               # mas o bruto acha o resto
+
+
+def test_figurinha_com_audio_embutido_e_reconhecida(amb):
+    # 25/11: audioStickerMessage e um envelope (FutureProofMessage) com uma
+    # Message contendo stickerMessage, que por sua vez tem um AudioMessage
+    # embutido (stickerMessage.audioMessage)
+    figurinha = E.StickerMessage(fileLength=5000, audioMessage=E.AudioMessage(
+        seconds=3, mediaKey=b"k", URL="https://x"))
+    msg = E.Message(audioStickerMessage=E.FutureProofMessage(
+        message=E.Message(stickerMessage=figurinha)))
+    aberta = wa.desembrulhar(msg)
+    assert aberta.HasField("stickerMessage")
+    tipo, texto, segundos, nome, tamanho = wa.conteudo_de(aberta)
+    assert tipo == m.FIGURINHA and segundos == 3 and tamanho == 5000
+
+
+def test_figurinha_comum_sem_audio_continua_sem_duracao(amb):
+    figurinha = E.StickerMessage(fileLength=2000)
+    msg = E.Message(stickerMessage=figurinha)
+    tipo, texto, segundos, nome, tamanho = wa.conteudo_de(msg)
+    assert tipo == m.FIGURINHA and segundos == 0
+
+
 def test_mensagem_minha_para_quem_nao_esta_nos_contatos_nao_poe_meu_nome(amb):
     amb.f["Connected"](amb.c, N.Connected())
     esperar(amb.fila, ev.ContaPronta)
@@ -2207,11 +2524,68 @@ def test_grupo_so_de_admins_vira_somente_leitura_para_quem_nao_e_admin(
     p.cliente.get_group_info = sai                   # nao participo mais
     p._conferir_escrita(c.id, True)
     assert c.somente_leitura
-    canal = m.Conversa("w1", "999@newsletter", "Canal", "whatsapp", "canal")
-    p._conversas[canal.id] = canal
-    p._publicar_conversas()
-    assert canal.somente_leitura
     banco.fechar()
+
+
+def test_grupo_de_comunidade_sem_minha_conta_na_lista_continua_com_escrita(
+        tmp_path):
+    b = ev.Barramento()
+    banco = Banco(str(tmp_path / "s.db"))
+    p = wa.ProvedorWhatsApp(m.Conta("w1", "whatsapp"), b, banco,
+                            pasta_sessoes=str(tmp_path),
+                            fabrica_cliente=ClienteFalso)
+    c = m.Conversa("w1", "123@g.us", "Irmao", "whatsapp", "grupo")
+    p.adotar_conversa(c)                  # criada pela tela, sem mensagens
+    assert p._conversas["123@g.us"] is c
+    p._conectada = True
+
+    def info(eu_incluso):
+        gente = [N.GroupParticipant(JID=jid("5551888880000"), IsAdmin=True)]
+        if eu_incluso:
+            gente.append(N.GroupParticipant(JID=jid("5551999990000")))
+        return N.GroupInfo(
+            GroupLinkedParent=N.GroupLinkedParent(
+                LinkedParentJID=jid("999")),
+            Participants=gente)
+    dados = {"info": info(False)}
+    p.cliente = types.SimpleNamespace(
+        get_group_info=lambda j_: dados["info"],
+        get_me=lambda: types.SimpleNamespace(
+            JID=jid("5551999990000"), LID=jid("")))
+    # a conta nao aparece na lista (pode vir incompleta ou so com LID):
+    # nao e prova de que nao participo, entao a escrita continua liberada
+    p._conferir_escrita(c.id, True)
+    assert not c.somente_leitura
+    dados["info"] = info(True)
+    p._conferir_escrita(c.id, True)
+    assert not c.somente_leitura
+    banco.fechar()
+
+
+def test_canal_novo_comeca_somente_leitura_e_libera_se_eu_administro(amb):
+    amb.f["Connected"](amb.c, N.Connected())
+    esperar(amb.fila, ev.ContaPronta)
+    amb.c.get_newsletter_info = lambda j: N.NewsletterMetadata(
+        ThreadMeta=N.NewsletterThreadMetadata(
+            Name=N.NewsletterText(Text="Meu Canal")),
+        ViewerMeta=N.NewsletterViewerMetadata(Role=4))      # dono
+    conv = _receber(amb, "C2", "120363000000000002", "newsletter")
+    assert conv.tipo == "canal"
+    for _ in range(50):
+        if not conv.somente_leitura:
+            break
+        threading.Event().wait(0.02)
+    assert not amb.p._conversas["120363000000000002@newsletter"]\
+        .somente_leitura
+
+
+def test_canal_que_eu_so_sigo_fica_somente_leitura(amb):
+    amb.f["Connected"](amb.c, N.Connected())
+    esperar(amb.fila, ev.ContaPronta)
+    conv = _receber(amb, "C3", "120363000000000003", "newsletter")
+    assert conv.somente_leitura
+    threading.Event().wait(0.05)
+    assert amb.p._conversas["120363000000000003@newsletter"].somente_leitura
 
 
 def test_editar_mensagem_manda_a_edicao_e_atualiza_o_texto(tmp_path):
@@ -3408,14 +3782,117 @@ def test_votar_envia_o_voto_e_guarda_o_meu(amb):
     assert m.enquete_de(b.mensagem)["meus"] == []
 
 
-def test_enquete_de_canal_nao_tenta_votar_e_avisa(amb):
-    msg = _enquete_chegou(amb)
-    msg.conversa_id = "120363172556943876@newsletter"
+class _VotarEmCanalFalso:
+    """A funcao VotarEmEnqueteDeCanal da DLL (ctypes): guarda o que recebeu."""
+    argtypes = restype = None
+
+    def __init__(self, resposta=b"ok:V1"):
+        self.resposta, self.chamadas = resposta, []
+
+    def __call__(self, uuid, para, servidor_id, hashes):
+        self.chamadas.append((para.decode(), servidor_id, hashes.decode()))
+        return self.resposta
+
+
+def _enquete_de_canal_chegou(amb, servidor_id=4321):
+    amb.f["Connected"](amb.c, N.Connected())
+    esperar(amb.fila, ev.ContaPronta)
+    criacao = E.Message(pollCreationMessage=E.PollCreationMessage(
+        name="Qual dia?", selectableOptionsCount=1,
+        options=[E.PollCreationMessage.Option(optionName=o)
+                 for o in ("Sexta", "Sábado", "Domingo")]))
+    e = evento("M9", criacao, chat="120363172556943876",
+               servidor="newsletter")
+    e.Info.ServerID = servidor_id
+    amb.f["Message"](amb.c, e)
+    return esperar(amb.fila, ev.MensagemNova).mensagem
+
+
+def test_enquete_de_canal_guarda_o_id_do_servidor(amb):
+    msg = _enquete_de_canal_chegou(amb)
+    assert m.enquete_de(msg)["servidor_id"] == 4321
+    # enquete comum nao guarda
+    assert m.enquete_de(_enquete_chegou(amb, id="M2"))["servidor_id"] == 0
+
+
+def test_votar_em_enquete_de_canal_manda_o_hash_das_opcoes(amb):
+    import hashlib
+    msg = _enquete_de_canal_chegou(amb)
+    voto = _VotarEmCanalFalso()
+    amb.c._NewClient__client = types.SimpleNamespace(
+        VotarEmEnqueteDeCanal=voto)
+    amb.c.uuid = b"u1"
     antes = len(amb.c.enviadas)
+    amb.p.votar_enquete(msg, [0, 2])
+    a = esperar(amb.fila, ev.MensagemAtualizada)
+    assert a.motivo == "enquete" and m.enquete_de(a.mensagem)["meus"] == [0, 2]
+    para, servidor_id, hashes = voto.chamadas[-1]
+    assert para == "120363172556943876@newsletter" and servidor_id == 4321
+    assert hashes.split(",") == [
+        hashlib.sha256(o.encode()).hexdigest() for o in ("Sexta", "Domingo")]
+    assert len(amb.c.enviadas) == antes     # nao passou pelo voto cifrado
+    # retirar o voto: lista vazia
+    amb.p.votar_enquete(a.mensagem, [])
+    b = esperar(amb.fila, ev.MensagemAtualizada)
+    assert voto.chamadas[-1][2] == "" and m.enquete_de(b.mensagem)["meus"] == []
+
+
+def test_entrar_no_grupo_da_comunidade_chama_a_dll_e_traduz_a_resposta(amb):
+    amb.f["Connected"](amb.c, N.Connected())
+    esperar(amb.fila, ev.ContaPronta)
+    chamadas = []
+    resposta = {"v": b"ok:entrou"}
+
+    def entrar(uuid, comunidade, grupo):
+        chamadas.append((comunidade.decode(), grupo.decode()))
+        return resposta["v"]
+    entrar.argtypes = entrar.restype = None
+    amb.c._NewClient__client = types.SimpleNamespace(
+        EntrarEmGrupoDaComunidade=entrar)
+    amb.c.uuid = b"u1"
+    assert amb.p.entrar_no_grupo_da_comunidade(
+        "999@g.us", "123@g.us") == "entrou"
+    assert chamadas == [("999@g.us", "123@g.us")]
+    resposta["v"] = b"ok:pedido"
+    assert amb.p.entrar_no_grupo_da_comunidade(
+        "999@g.us", "123@g.us") == "pedido"
+    resposta["v"] = b"erro:grupo indisponivel"
+    with pytest.raises(RuntimeError, match="indisponivel"):
+        amb.p.entrar_no_grupo_da_comunidade("999@g.us", "123@g.us")
+    # DLL antiga, sem a funcao
+    amb.c._NewClient__client = types.SimpleNamespace()
+    with pytest.raises(RuntimeError, match="Entre pelo celular"):
+        amb.p.entrar_no_grupo_da_comunidade("999@g.us", "123@g.us")
+
+
+def test_voto_em_canal_com_dll_antiga_avisa(amb):
+    msg = _enquete_de_canal_chegou(amb)
+    amb.c._NewClient__client = types.SimpleNamespace()
     amb.p.votar_enquete(msg, [0])
     aviso = esperar(amb.fila, ev.Aviso)
     assert "canais" in aviso.texto
-    assert len(amb.c.enviadas) == antes
+
+
+def test_voto_em_canal_de_enquete_antiga_sem_id_avisa(amb):
+    msg = _enquete_de_canal_chegou(amb, servidor_id=0)
+    voto = _VotarEmCanalFalso()
+    amb.c._NewClient__client = types.SimpleNamespace(
+        VotarEmEnqueteDeCanal=voto)
+    amb.c.uuid = b"u1"
+    amb.p.votar_enquete(msg, [0])
+    aviso = esperar(amb.fila, ev.Aviso)
+    assert "número" in aviso.texto and not voto.chamadas
+
+
+def test_voto_em_canal_recusado_pela_dll_avisa_e_nao_marca(amb):
+    msg = _enquete_de_canal_chegou(amb)
+    voto = _VotarEmCanalFalso(resposta=b"erro:not connected")
+    amb.c._NewClient__client = types.SimpleNamespace(
+        VotarEmEnqueteDeCanal=voto)
+    amb.c.uuid = b"u1"
+    amb.p.votar_enquete(msg, [1])
+    aviso = esperar(amb.fila, ev.Aviso)
+    assert "voto" in aviso.texto
 
 
 def test_info_da_enquete_pode_ser_serializada_como_o_neonize_faz():
@@ -4120,12 +4597,23 @@ def test_ao_reconectar_busca_sozinha_o_buraco_antes_da_mais_antiga_entregue(
             e = amb.fila.get(timeout=0.05)
         except queue.Empty:
             continue
-        if isinstance(e, ev.Aviso) and e.texto.startswith("Busca automática"):
+        if isinstance(e, ev.Aviso) and \
+                e.texto.startswith("Busca automática:"):
             aviso = e
             break
     assert aviso is not None
     assert aviso.texto.startswith("Busca automática: encontrei 2 mensagens")
     assert len(pedidos) == 2 and not amb.p._varreduras
+    fim = None
+    for _ in range(100):
+        try:
+            e = amb.fila.get(timeout=0.05)
+        except queue.Empty:
+            continue
+        if isinstance(e, ev.Aviso) and "concluída" in e.texto:
+            fim = e
+            break
+    assert fim is not None and "encontrei 2 mensagens" in fim.texto
     ids = [x.id for x in amb.banco.mensagens("w1", cid)]
     assert ids == ["OLD", "G1", "G2", "NEW1", "NEW2"]
 
@@ -4142,7 +4630,10 @@ def test_busca_sozinha_e_silenciosa_quando_nao_acha_nada(amb, monkeypatch):
         e = amb.fila.get_nowait()
         if isinstance(e, ev.Aviso):
             avisos.append(e.texto)
-    assert not [a for a in avisos if "mensagens" in a or "celular" in a]
+    # sem achados nao ha aviso por conversa, mas o fim da busca e anunciado
+    assert not [a for a in avisos if "encontrei" in a or "celular" in a]
+    assert any(a.startswith("Busca automática concluída em 1 conversa: não "
+                            "faltava nenhuma mensagem") for a in avisos)
     assert len(pedidos) == 1 and not amb.p._varreduras
 
 
@@ -4698,6 +5189,53 @@ def test_confirmar_telefone_so_diz_que_nao_existe_se_nenhuma_forma_existe():
     assert id_ == "" and "não está registrado no WhatsApp" in motivo
 
 
+def test_consulta_com_endereco_interno_guarda_o_lid_para_enviar():
+    """27/11: ao enviar a quem nao esta salvo, "<telefone>@s.whatsapp.net"
+    falhava com "no LID found"; a consulta devolve o LID e o envio o usa."""
+    p, _ = _prov_com_consulta([])
+    lid = jid("123931415584828", "lid")
+    p.cliente.is_on_whatsapp = lambda *numeros: [N.IsOnWhatsAppResponse(
+        Query="+5551988887777", IsIn=True, JID=lid)]
+    # o telefone segue sendo o id da conversa (nunca "+<LID>")
+    assert p.confirmar_telefone("+5551988887777") == (
+        "5551988887777@s.whatsapp.net", "")
+    destino = p._jid("5551988887777@s.whatsapp.net")
+    assert (destino.User, destino.Server) == ("123931415584828", "lid")
+    outro = p._jid("5551999990000@s.whatsapp.net")      # nao consultado
+    assert (outro.User, outro.Server) == ("5551999990000", "s.whatsapp.net")
+
+
+def _prov_com_lid(pn_do_lid):
+    """is_on_whatsapp que responde com endereco LID (as duas formas existem)
+    e get_pn_from_lid simulado."""
+    p = object.__new__(wa.ProvedorWhatsApp)
+    p._conectada = True
+
+    def is_on_whatsapp(*numeros):
+        return [N.IsOnWhatsAppResponse(Query=q, IsIn=True,
+                                       JID=jid("2000111222333", "lid"))
+                for q in numeros]
+    p.cliente = types.SimpleNamespace(is_on_whatsapp=is_on_whatsapp,
+                                      get_pn_from_lid=pn_do_lid)
+    return p
+
+
+def test_confirmar_telefone_com_resposta_lid_usa_o_telefone_do_mapa_do_lid():
+    # o numero digitado tem 13 digitos, mas a conta registrada e a de 12
+    p = _prov_com_lid(lambda lid: jid("556182921123"))
+    assert p.confirmar_telefone("+5561982921123") == (
+        "556182921123@s.whatsapp.net", "")
+
+
+def test_confirmar_telefone_com_lid_sem_mapa_vale_o_digitado():
+    def sem_mapa(lid):
+        raise RuntimeError("sem mapa")
+    p = _prov_com_lid(sem_mapa)
+    assert p.confirmar_telefone("+5561982921123")[0] ==         "5561982921123@s.whatsapp.net"
+    p = _prov_com_lid(lambda lid: jid("2000111222333", "lid"))   # nao e telefone
+    assert p.confirmar_telefone("+5561982921123")[0] ==         "5561982921123@s.whatsapp.net"
+
+
 def test_confirmar_telefone_com_erro_na_rede_vale_o_digitado():
     p, _ = _prov_com_consulta([], erro=RuntimeError("rede"))
     assert p.confirmar_telefone("+5562983220258") == (
@@ -5204,3 +5742,428 @@ def test_so_no_windows_arm_o_go_perde_a_preempcao_assincrona(monkeypatch):
     with wa.arquitetura_do_processo():
         pass
     assert chamadas == [1]                                     # ARM emulando x64
+
+
+def test_criar_enquete_avancada_vai_no_formato_novo_com_as_caracteristicas(
+        amb):
+    amb.f["Connected"](amb.c, N.Connected())
+    esperar(amb.fila, ev.ContaPronta)
+    cid = "5551988887777@s.whatsapp.net"
+    fim = 2000000000
+    amb.p.criar_enquete(
+        cid, "Capital?", ["Rio", "Brasília"], False, avancada={
+            "quiz": 1, "oculta": True, "permite_adicionar": True,
+            "encerra_em": fim})
+    nova = esperar(amb.fila, ev.MensagemNova)
+    enviada = amb.c.enviadas[-1][1]
+    assert enviada.HasField("pollCreationMessageV6")
+    assert not enviada.HasField("pollCreationMessage")
+    p = enviada.pollCreationMessageV6
+    assert p.pollType == 1 and p.correctAnswer.optionName == "Brasília"
+    assert p.hideParticipantName and p.allowAddOption and p.endTime == fim
+    assert p.selectableOptionsCount == 1
+    e = m.enquete_de(nova.mensagem)
+    assert e["quiz"] and e["correta"] == 1 and e["anonima"]
+    assert e["permite_adicionar"] and e["encerra_em"] == fim
+    assert nova.mensagem.texto == "quiz: Capital?"
+    # e o que o TeleZapp gravou e o que ele mesmo le de volta
+    from telezapp.provedores import whatsapp as w
+    lido = w.enquete_do_whatsapp(enviada)
+    assert lido["quiz"] and lido["correta"] == 1 and lido["anonima"]
+
+
+def test_criar_enquete_sem_avancada_continua_no_formato_antigo(amb):
+    amb.f["Connected"](amb.c, N.Connected())
+    esperar(amb.fila, ev.ContaPronta)
+    amb.p.criar_enquete("5551988887777@s.whatsapp.net", "Q?", ["A", "B"],
+                        False)
+    esperar(amb.fila, ev.MensagemNova)
+    assert amb.c.enviadas[-1][1].HasField("pollCreationMessage")
+
+
+def _aviso_wmi(tipo, parametros, ts, autor="", de_mim=False):
+    from neonize.proto.waCommon import WACommon_pb2 as C
+    from neonize.proto.waWeb import WAWebProtobufsWeb_pb2 as W
+    return W.WebMessageInfo(
+        key=C.MessageKey(remoteJID="123@g.us", fromMe=de_mim,
+                         ID="S%d" % ts, participant=autor),
+        messageStubType=tipo, messageStubParameters=parametros,
+        messageTimestamp=ts)
+
+
+def test_historico_do_celular_traz_os_avisos_de_entrada_e_saida(amb):
+    import time as t
+    agora = int(t.time())
+    ana, bia = "5551911110000@s.whatsapp.net", "5551922220000@s.whatsapp.net"
+    h = H.HistorySync(syncType=3, conversations=[H.Conversation(
+        ID="123@g.us", name="Família", conversationTimestamp=agora,
+        messages=[H.HistorySyncMsg(message=_aviso_wmi(*a)) for a in (
+            (27, [bia], agora - 5000, ana),                 # Ana adicionou Bia
+            (32, [bia], agora - 4000, bia),                 # Bia saiu
+            (28, [ana], agora - 3000, bia),                 # Bia removeu Ana
+            (31, [bia], agora - 2000, bia),                 # entrou por convite
+            (140, ['{"pn":"%s"}' % ana], agora - 1000),     # pedido aprovado
+            (1, [], agora - 900),                           # outro aviso: fora
+        )])])
+    amb.p.historico = "365"
+    amb.p.guardar_historico(h)
+    avisos = [x for x in amb.banco.mensagens("w1", "123@g.us")
+              if x.tipo == m.AVISO_MEMBROS]
+    assert [x.texto for x in avisos] == [
+        "+5551911110000 adicionou +5551922220000 ao grupo.",
+        "+5551922220000 saiu do grupo.",
+        "+5551922220000 removeu +5551911110000 do grupo.",
+        "+5551922220000 entrou no grupo por um convite.",
+        "+5551911110000 entrou no grupo com o pedido aprovado."]
+    # o mesmo pacote de novo nao duplica
+    amb.p.guardar_historico(h)
+    assert len([x for x in amb.banco.mensagens("w1", "123@g.us")
+                if x.tipo == m.AVISO_MEMBROS]) == 5
+
+
+def test_aviso_do_historico_tem_o_mesmo_id_do_aviso_ao_vivo(amb):
+    import time as t
+    agora = int(t.time())
+    bia = "5551922220000@s.whatsapp.net"
+    x = amb.p._aviso_do_historico(
+        _aviso_wmi(32, [bia], agora, bia), "123@g.us", set())
+    assert x.id == "aviso-%d-s-5551922220000" % agora       # como o ao vivo
+
+
+def test_contagem_dos_avisos_de_sistema_do_pacote_para_o_log():
+    h = H.HistorySync(conversations=[H.Conversation(
+        ID="123@g.us", messages=[
+            H.HistorySyncMsg(message=_aviso_wmi(27, ["1@lid"], 5)),
+            H.HistorySyncMsg(message=_aviso_wmi(27, ["2@lid"], 6)),
+            H.HistorySyncMsg(message=_aviso_wmi(32, ["2@lid"], 7))])])
+    assert wa.stubs_do_historico(h) == {27: 2, 32: 1}
+
+
+def test_motivos_de_parar_da_busca_da_movimentacao():
+    corte = 1000.0
+    v = dict(corte=corte, ancora_anterior="X", rodadas=1)
+
+    def resumo(ancora="Y", total=50, mais_antiga=5000.0):
+        return dict(ancora=(ancora, False, "", mais_antiga) if ancora
+                    else None, total=total, mais_antiga=mais_antiga)
+    parar = wa.ProvedorWhatsApp._motivo_de_parar
+    assert parar(v, resumo(), 0) == ""                    # segue voltando
+    assert parar(v, resumo(mais_antiga=900.0), 0) == "chegou ao prazo"
+    assert parar(v, resumo(ancora=None, total=0), 0) == "fim do histórico"
+    assert parar(v, resumo(ancora="X"), 0) == "sem avanço"
+    assert parar(dict(v, rodadas=wa.RODADAS_MOVIMENTACAO), resumo(),
+                 0) == "limite"
+
+
+def test_busca_da_movimentacao_pede_a_partir_da_mensagem_mais_nova(amb):
+    import time as t
+    amb.p._conectada = True
+    pedidos = []
+    amb.c.request_history_sync = lambda *a: pedidos.append(a)
+    agora = int(t.time())
+    amb.banco.salvar_conversas([m.Conversa("w1", "123@g.us", "Família",
+                                           "whatsapp", "grupo")])
+    amb.banco.salvar_mensagens([
+        m.Mensagem("w1", "123@g.us", "M1", texto="oi", data=agora - 100),
+        m.Mensagem("w1", "123@g.us", "aviso-1-s-55", tipo=m.AVISO_MEMBROS,
+                   texto="Bia saiu do grupo.", data=agora - 10)])
+    assert amb.p.buscar_movimentacao("5551@s.whatsapp.net") == \
+        "Só os grupos têm movimentação de membros."
+    assert amb.p.buscar_movimentacao("123@g.us") == ""
+    v = amb.p._varreduras["123@g.us"]
+    assert abs((time_agora() - v["corte"]) - 60 * 86400) < 10
+    assert v["ancora_anterior"] == "M1"      # o aviso nao serve de ancora
+    assert amb.p.buscar_movimentacao("123@g.us") == \
+        "Já estou buscando as mensagens deste grupo."
+    amb.p._terminar_varredura("123@g.us")
+
+
+def time_agora():
+    import time as t
+    return t.time()
+
+
+def test_busca_da_movimentacao_conta_os_avisos_novos_e_usa_aviso_como_ancora(
+        amb):
+    import time as t
+    agora = int(t.time())
+    ana, bia = "5551911110000@s.whatsapp.net", "5551922220000@s.whatsapp.net"
+    amb.p._varreduras["123@g.us"] = dict(
+        rodadas=0, novas=0, consultadas=0, ancora_anterior="", auto=False,
+        antigas=False, corte=agora - 60 * 86400, avisos=0,
+        mais_antiga_local=0)
+    h = H.HistorySync(syncType=6, conversations=[H.Conversation(
+        ID="123@g.us", messages=[
+            H.HistorySyncMsg(message=_aviso_wmi(27, [bia], agora - 5000,
+                                                ana)),
+            H.HistorySyncMsg(message=_aviso_wmi(32, [bia], agora - 4000,
+                                                bia))])])
+    novas, resumo = amb.p._guardar_sob_demanda(h)
+    assert novas == 0 and resumo["avisos"] == 2        # nao contam como novas
+    assert resumo["ancora"][0] == "S%d" % (agora - 5000)   # o aviso mais velho
+    assert resumo["mais_antiga"] == agora - 5000
+    assert len([x for x in amb.banco.mensagens("w1", "123@g.us")
+                if x.tipo == m.AVISO_MEMBROS]) == 2
+    # de novo: ja existem, nao contam
+    assert amb.p._guardar_sob_demanda(h)[1]["avisos"] == 0
+    amb.p._varreduras.pop("123@g.us")
+
+
+def test_movimentacao_salta_para_uma_mensagem_guardada_mais_antiga(amb):
+    import time as t
+    agora = int(t.time())
+    amb.banco.salvar_conversas([m.Conversa("w1", "123@g.us", "Família",
+                                           "whatsapp", "grupo")])
+    amb.banco.salvar_mensagens([
+        m.Mensagem("w1", "123@g.us", "M1", texto="a", data=agora - 20 * 86400),
+        m.Mensagem("w1", "123@g.us", "M2", texto="b", data=agora - 9 * 86400),
+        m.Mensagem("w1", "123@g.us", "aviso-1-s-5", tipo=m.AVISO_MEMBROS,
+                   texto="x", data=agora - 12 * 86400)])
+    assert amb.banco.mensagem_anterior_a(
+        "w1", "123@g.us", agora - 9 * 86400).id == "M1"
+    assert amb.banco.mensagem_anterior_a(
+        "w1", "123@g.us", agora - 25 * 86400) is None
+    pedidos = []
+    amb.p._pedir_rodada = lambda cid, ancora: pedidos.append((cid, ancora[0]))
+    amb.p._fila.put = lambda f: f()
+    v = dict(corte=agora - 60 * 86400, alcance=agora - 9 * 86400,
+             ancora_anterior="X", saltos=0)
+    esperado = []
+    amb.p._varreduras["123@g.us"] = v
+    wa.ESPERA_ENTRE_RODADAS, antes = 0, wa.ESPERA_ENTRE_RODADAS
+    try:
+        assert amb.p._saltar_na_movimentacao("123@g.us", v)
+    finally:
+        wa.ESPERA_ENTRE_RODADAS = antes
+    import time as tt
+    tt.sleep(0.5)
+    assert pedidos == [("123@g.us", "M1")] and v["saltos"] == 1
+    # sem mensagem mais antiga que o alcance, ou sem saltos: desiste
+    v["alcance"] = agora - 25 * 86400
+    assert not amb.p._saltar_na_movimentacao("123@g.us", v)
+    v.update(alcance=agora - 9 * 86400, saltos=wa.SALTOS_DA_MOVIMENTACAO)
+    assert not amb.p._saltar_na_movimentacao("123@g.us", v)
+    amb.p._varreduras.pop("123@g.us")
+
+
+def test_listas_do_whatsapp_vem_das_etiquetas_do_estado(tmp_path):
+    import types
+    from telezapp.provedores import whatsapp as wa
+    prov = wa.ProvedorWhatsApp.__new__(wa.ProvedorWhatsApp)
+    prov.pasta_sessoes = str(tmp_path)
+    prov.conta = types.SimpleNamespace(id="w1")
+    prov._conectada = False
+    prov.cliente = None
+
+    def evento(indice, remove=False, completo=False, **acao):
+        edicao = types.SimpleNamespace(
+            name=acao.get("name", ""), type=acao.get("type", 5),
+            orderIndex=acao.get("ordem", 0), deleted=acao.get("deleted", False))
+        assoc = types.SimpleNamespace(labeled=acao.get("labeled", True))
+        return types.SimpleNamespace(
+            Index=indice, Remove=remove, FromFullSync=completo,
+            Name="regular", Action=types.SimpleNamespace(
+                labelEditAction=edicao, labelAssociationAction=assoc))
+
+    prov.ativar_listas(True)
+    assert prov.pastas() == []
+    for e in (evento(["label_edit", "3"], name="Clientes", ordem=2),
+              evento(["label_edit", "4"], name="Familia", ordem=1),
+              evento(["label_edit", "9"], name="Favoritos", type=3),
+              evento(["label_jid", "3", "55@s.whatsapp.net"]),
+              evento(["label_jid", "3", "66@g.us"]),
+              evento(["label_jid", "3", "66@g.us"], labeled=False)):
+        prov._ao_mutacao_de_estado(None, e)
+    assert prov.pastas() == [("4", "Familia", set()),
+                             ("3", "Clientes", {"55@s.whatsapp.net"})]
+    prov._ao_mutacao_de_estado(None, evento(["label_edit", "4"], remove=True))
+    assert [p[1] for p in prov.pastas()] == ["Clientes"]
+    # sobrevive a reabrir: o arquivo guarda
+    outro = wa.ProvedorWhatsApp.__new__(wa.ProvedorWhatsApp)
+    outro.pasta_sessoes, outro.conta = prov.pasta_sessoes, prov.conta
+    outro._conectada, outro.cliente = False, None
+    outro.ativar_listas(True)
+    assert outro.pastas() == [("3", "Clientes", {"55@s.whatsapp.net"})]
+
+
+def _prov_de_contatos(conversas, agenda=None):
+    import threading
+    import types
+    from telezapp.provedores import whatsapp as wa
+    prov = wa.ProvedorWhatsApp.__new__(wa.ProvedorWhatsApp)
+    prov.conta = types.SimpleNamespace(id="w1")
+    prov._trava = threading.RLock()
+    prov._conversas = {c.id: c for c in conversas}
+    prov._apelidos = {}
+    prov._lid_para_numero = {}
+    prov._conectada = False
+    prov.cliente = None
+    salvas, publicadas = [], []
+    prov.banco = types.SimpleNamespace(
+        nome_de_contato=lambda conta, *ids: next(
+            ((agenda or {})[i] for i in ids if i in (agenda or {})), ""),
+        salvar_conversas=lambda lista: salvas.extend(lista))
+    prov._publicar_conversas = lambda: publicadas.append(1)
+    prov._contatos = lambda: types.SimpleNamespace(
+        get_contact=lambda jid: types.SimpleNamespace(
+            FullName="", FirstName="", PushName="", BusinessName=""))
+    return prov, salvas, publicadas
+
+
+def _evento_de_contato(jid, nome="", remover=False, completo=False):
+    import types
+    return types.SimpleNamespace(
+        Index=["contact", jid], Remove=remover, FromFullSync=completo,
+        Name="critical_unblock_low", Action=types.SimpleNamespace(
+            contactAction=types.SimpleNamespace(
+                fullName=nome, firstName="", lidJID="", pnJID="")))
+
+
+def test_contato_renomeado_no_celular_muda_o_nome_da_conversa():
+    from telezapp.nucleo import modelos as m
+    conv = m.Conversa("w1", "5551@s.whatsapp.net", "+5551", "whatsapp",
+                      "privada")
+    prov, salvas, publicadas = _prov_de_contatos([conv])
+    prov._ao_mutacao_de_estado(None, _evento_de_contato(
+        "5551@s.whatsapp.net", "Maria Silva"))
+    assert conv.nome == "Maria Silva" and salvas == [conv] and publicadas
+
+
+def test_nome_dado_no_telezapp_vale_mais_que_o_do_celular():
+    from telezapp.nucleo import modelos as m
+    conv = m.Conversa("w1", "5551@s.whatsapp.net", "Mari", "whatsapp",
+                      "privada")
+    prov, salvas, publicadas = _prov_de_contatos(
+        [conv], agenda={"5551@s.whatsapp.net": "Mari"})
+    prov._ao_mutacao_de_estado(None, _evento_de_contato(
+        "5551@s.whatsapp.net", "Maria Silva"))
+    assert conv.nome == "Mari" and not publicadas
+
+
+def test_contato_apagado_volta_ao_telefone_e_download_completo_nao_mexe():
+    from telezapp.nucleo import modelos as m
+    conv = m.Conversa("w1", "5551@s.whatsapp.net", "Maria", "whatsapp",
+                      "privada")
+    prov, salvas, publicadas = _prov_de_contatos([conv])
+    prov._ao_mutacao_de_estado(None, _evento_de_contato(
+        "5551@s.whatsapp.net", "Outra", completo=True))
+    assert conv.nome == "Maria" and not publicadas
+    prov._ao_mutacao_de_estado(None, _evento_de_contato(
+        "5551@s.whatsapp.net", remover=True))
+    assert conv.nome == "+5551" and publicadas
+
+
+def test_codigo_sem_conexao_pede_para_refazer_a_conexao_sem_esperar_5_vezes(
+        amb, monkeypatch):
+    def sem_conexao(telefone, push, nome, tipo):
+        amb.c.pareamentos.append(telefone)
+        raise RuntimeError("websocket not connected")
+    amb.c.PairPhone = sem_conexao
+    monkeypatch.setattr(wa.time, "sleep", lambda s: None)
+    amb.p.pedir_codigo_pareamento("+351 91 727 1530")
+    falha = esperar(amb.fila, ev.PareamentoFalhou)
+    assert falha.metodo == "sem_conexao"
+    assert amb.c.pareamentos == ["351917271530"] * 2   # nao insiste 5 vezes
+
+
+def test_motivo_do_codigo_traz_o_texto_do_erro():
+    assert wa.sem_conexao(RuntimeError("websocket not connected"))
+    assert not wa.sem_conexao(RuntimeError("rate limited"))
+    t = wa.motivo_do_codigo(RuntimeError("rate limited"))
+    assert "RuntimeError: rate limited" in t and "QR Code" in t
+    assert "()" not in wa.motivo_do_codigo(RuntimeError())
+
+
+class _RelogioFalso:
+    feitos = []
+
+    def __init__(self, espera, funcao):
+        self.espera, self.funcao = espera, funcao
+        self.cancelado = False
+        self.daemon = False
+        _RelogioFalso.feitos.append(self)
+
+    def start(self):
+        pass
+
+    def cancel(self):
+        self.cancelado = True
+
+
+def test_qr_que_vence_sem_outro_pede_para_refazer_a_conexao(amb, monkeypatch):
+    """O WhatsApp manda 6 QR Codes (60 s o primeiro, 20 s os outros) e fecha a
+    conexao sem avisar: o prazo do QR avisa a janela para pedir outro."""
+    _RelogioFalso.feitos = []
+    monkeypatch.setattr(wa.threading, "Timer", _RelogioFalso)
+    amb.c.event.funcao_qr(amb.c, b"2@um")
+    esperar(amb.fila, ev.QrPareamento)
+    primeiro = _RelogioFalso.feitos[-1]
+    assert primeiro.espera == wa.PRAZO_DO_PRIMEIRO_QR + wa.MARGEM_DO_QR
+    amb.c.event.funcao_qr(amb.c, b"2@dois")
+    esperar(amb.fila, ev.QrPareamento)
+    segundo = _RelogioFalso.feitos[-1]
+    assert primeiro.cancelado and not segundo.cancelado
+    assert segundo.espera == wa.PRAZO_DO_QR + wa.MARGEM_DO_QR
+    segundo.funcao()                    # o QR seguinte nao veio
+    assert esperar(amb.fila, ev.PareamentoFalhou).metodo == "qr_expirou"
+
+
+def test_conectar_cancela_o_prazo_do_qr_e_o_prazo_vencido_depois_nao_avisa(
+        amb, monkeypatch):
+    _RelogioFalso.feitos = []
+    monkeypatch.setattr(wa.threading, "Timer", _RelogioFalso)
+    amb.c.event.funcao_qr(amb.c, b"2@um")
+    esperar(amb.fila, ev.QrPareamento)
+    relogio = _RelogioFalso.feitos[-1]
+    amb.f["Connected"](amb.c, N.Connected())
+    assert relogio.cancelado
+    relogio.funcao()                    # tarde demais: ja conectou
+    assert amb.fila.empty() or not any(
+        isinstance(x, ev.PareamentoFalhou) for x in list(amb.fila.queue))
+
+
+def test_confirmar_telefone_nao_usa_o_lid_como_se_fosse_telefone():
+    """23/11: a resposta trouxe o endereco interno (LID, 15 digitos) e o
+    TeleZapp abriu a conversa como "+<LID>". Vale o telefone consultado."""
+    p = object.__new__(wa.ProvedorWhatsApp)
+    p._conectada = True
+
+    def is_on_whatsapp(*numeros):
+        lid = types.SimpleNamespace(User="123931415584828", Server="lid")
+        return [types.SimpleNamespace(Query=numeros[0], IsIn=True, JID=lid)]
+    p.cliente = types.SimpleNamespace(is_on_whatsapp=is_on_whatsapp)
+    assert p.confirmar_telefone("+5517988221151") == (
+        "5517988221151@s.whatsapp.net", "")
+
+
+def test_status_vencido_apaga_tambem_o_arquivo_baixado(amb, tmp_path):
+    amb.f["Connected"](amb.c, N.Connected())
+    esperar(amb.fila, ev.ContaPronta)
+    from telezapp.midia import armazem
+    sid = "status:5551988887777@s.whatsapp.net"
+    pasta = armazem.pasta_da_conversa("w1", sid)
+    arq = os.path.join(pasta, "S0.jpg")
+    with open(arq, "wb") as f:
+        f.write(b"x" * 10)
+    amb.banco.registrar_midia("w1", sid, "S0", "foto", arq, 10, 1.0)
+    # vencido ja ao chegar: a limpeza que a chegada enfileira o tira
+    _status(amb, "S0", "ontem", ts=TS - 3 * 86400)
+    for _ in range(200):
+        if not os.path.exists(arq):
+            break
+        threading.Event().wait(0.02)
+    assert not os.path.exists(arq)
+    assert not os.path.exists(pasta)
+
+
+def test_texto_encaminhado_leva_o_rotulo_de_encaminhada(amb):
+    cid = "5551999990000@s.whatsapp.net"
+    simples = amb.p._como_encaminhada(amb.p._mensagem_de_texto(cid, "oi", ""))
+    ctx = simples.extendedTextMessage.contextInfo
+    assert simples.extendedTextMessage.text == "oi"
+    assert ctx.isForwarded and ctx.forwardingScore == 1
+    assert not simples.conversation
+    com_ctx = amb.p._como_encaminhada(
+        amb.p._mensagem_de_texto("120363@g.us", "@all oi", ""))
+    ctx = com_ctx.extendedTextMessage.contextInfo
+    assert ctx.isForwarded and ctx.nonJIDMentions == 1

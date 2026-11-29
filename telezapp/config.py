@@ -176,6 +176,11 @@ def definir_cfg(cfg):
     _cfg_de_contas = cfg
 
 
+def cfg_ativa():
+    """A configuracao ativa (None antes de o TeleZapp PRO abrir)."""
+    return _cfg_de_contas
+
+
 def contas_separadas():
     """True quando cada conta guarda os dados em uma pasta propria (o
     banco de conversas, as sessoes e as midias). False (opcao
@@ -321,6 +326,10 @@ class Opcao:
 
 MENSAGENS_POR_VEZ = (50, 5000)
 
+# Recursos que ainda nao sabemos se funcionam bem para todos: cada um tem uma
+# caixa propria, desligada, e marcar qualquer uma mostra um aviso (so OK).
+CATEGORIA_EXPERIMENTAL = "Recursos experimentais"
+
 # Escondida enquanto aparencia.MODO_VISUAL_DISPONIVEL for False
 OPCAO_MODO_EXIBICAO = Opcao(
     "modo_exibicao", "Modo de exibição", "Interface", "automatico",
@@ -345,6 +354,17 @@ OPCOES = (
           "conversas. Conversas com mais não lidas que isso mostram todas "
           "elas. No WhatsApp, o que vem do celular chega em até 50 de cada "
           "vez.", numero=MENSAGENS_POR_VEZ),
+    Opcao("rotulo_encaminhada",
+          "Incluir o rótulo de encaminhada nas mensagens que eu encaminhar",
+          "Mensagens", True,
+          "Marcada, a mensagem encaminhada pelo TeleZapp PRO chega com o aviso "
+          "\"Encaminhada\", como se fosse encaminhada pelo aplicativo do "
+          "serviço. No WhatsApp o aviso vai junto com a mensagem. No "
+          "Telegram, para uma conversa da mesma conta, a mensagem é "
+          "encaminhada de verdade e aparece \"Encaminhada de\" com o nome de "
+          "quem a escreveu. Para outra conta do Telegram, ou vindo do WhatsApp, "
+          "o Telegram não tem como mostrar o aviso. "
+          "Desmarcada, o conteúdo é reenviado como mensagem nova, sem aviso."),
     Opcao("tamanho_letra", "Tamanho da letra", "Interface", 100,
           "O tamanho das letras da janela principal: listas, caixa de "
           "digitar e botões. Vale na hora.",
@@ -360,7 +380,7 @@ OPCOES = (
           "deixar de tocar nesse tempo) e, como no próprio WhatsApp, quem "
           "esconde o seu status também não vê o dos outros."),
     Opcao("avisar_chamadas_whatsapp", "Avisar chamadas recebidas",
-          "Interface", True,
+          "Mídias", True,
           "Quando alguém liga pelo WhatsApp ou pelo Telegram, o TeleZapp PRO "
           "avisa: no WhatsApp, quando ele não consegue atender (sem o "
           "componente de chamadas), abre uma janela dizendo quem está "
@@ -372,8 +392,154 @@ OPCOES = (
           "ela não conta como mensagem não lida, como se não tivesse "
           "acontecido. Ele não recusa a chamada: o celular e os outros "
           "aparelhos continuam tocando. Vale para as chamadas que chegarem "
-          "depois de desmarcar.", servico="whatsapp,telegram"),
-    Opcao("como_me_chamar", "Como me chamar nas mensagens", "Interface", "",
+          "depois de desmarcar.", servico="whatsapp,telegram",
+          grupo="Chamadas de voz e vídeo"),
+    Opcao("listas_do_whatsapp", "Listas do WhatsApp como filtro",
+          "Interface", True,
+          "Com uma só conta do WhatsApp escolhida na caixa de contas, mostra "
+          "a caixa Lista para ver só as conversas de uma das suas listas, e "
+          "o botão Listas, nos detalhes da conversa, para pôr ou tirar a "
+          "conversa de uma lista. Na primeira vez, o TeleZapp PRO baixa as "
+          "listas do celular (o que pode repetir avisos antigos de "
+          "conversas arquivadas ou fixadas). Desmarcada, a caixa e o botão "
+          "somem e o TeleZapp PRO não baixa nada.", servico="whatsapp"),
+    Opcao("chat_de_voz_telegram",
+          "Chat de voz de grupo e lives de canal do Telegram",
+          CATEGORIA_EXPERIMENTAL, False,
+          "Experimental. Liga o botão Entrar no chat de voz (e o item do "
+          "menu Chamadas) nos grupos e canais do Telegram. Com um chat de "
+          "voz ou uma live em andamento, você entra com o microfone "
+          "silenciado, vê a lista de participantes, pode abrir o microfone "
+          "ou levantar a mão e é avisado de quem entra e sai (só em chats "
+          "pequenos). Nas lives de canal você só ouve. Entrar nunca cria um "
+          "chat de voz. Ainda não sabemos se funciona bem em todos os "
+          "computadores e contas; se o desempenho não for satisfatório, o "
+          "recurso pode sair do TeleZapp PRO nas próximas versões. Desmarcada, "
+          "os botões e o item do menu somem.", servico="telegram"),
+    Opcao("chat_de_voz_avisar_inicio",
+          "Avisar chats de voz e lives que começam nas suas conversas",
+          CATEGORIA_EXPERIMENTAL, False,
+          "Experimental. Quando um chat de voz ou uma live começa num grupo "
+          "ou canal do Telegram, o TeleZapp PRO fala o aviso, e a linha da "
+          "conversa na lista passa a dizer \"chat de voz em andamento\" ou "
+          "\"live em andamento\" enquanto durar. Ao abrir o TeleZapp PRO, a "
+          "marca vale para o que já estava em andamento. Não precisa da "
+          "caixa do chat de voz marcada, mas sem ela você não consegue "
+          "entrar por aqui. Se o desempenho não for satisfatório, o recurso "
+          "pode sair do TeleZapp PRO nas próximas versões.",
+          servico="telegram"),
+    Opcao("chamada_em_espera",
+          "Aviso de segunda chamada (chamada em espera)",
+          CATEGORIA_EXPERIMENTAL, False,
+          "Experimental. Quando uma chamada chega com outra em andamento, "
+          "no WhatsApp ou no Telegram, o TeleZapp PRO avisa em vez de recusar "
+          "sozinho: você escolhe entre Recusar, que mantém a chamada atual, "
+          "e Encerrar e aceitar, que desliga a atual e atende a nova. Não há "
+          "colocar a primeira em espera: ao trocar, ela termina. Com a "
+          "chamada em espera tocando, o atalho de atender faz Encerrar e "
+          "aceitar e o de recusar recusa só a nova. Desmarcada, a segunda "
+          "chamada é recusada em silêncio, como antes. Se o desempenho não "
+          "for satisfatório, o recurso pode sair do TeleZapp PRO nas próximas "
+          "versões."),
+    Opcao("chamada_grupo_whatsapp",
+          "Chamadas em grupo do WhatsApp",
+          CATEGORIA_EXPERIMENTAL, False,
+          "Experimental. Nas conversas de grupo do WhatsApp, o botão Iniciar "
+          "chamada (e Ligar para esta conversa, no menu Chamadas) liga para "
+          "todos os membros: o WhatsApp só deixa em grupos de até 32 "
+          "participantes. Uma chamada em grupo que chega passa a tocar com o "
+          "nome do grupo, e a janela da chamada mostra quem está nela. "
+          "Só voz, sem vídeo. Desmarcada, uma chamada em grupo que chega "
+          "toca como antes, sem ser reconhecida como de grupo. Se o "
+          "desempenho não for satisfatório, o recurso pode sair do TeleZapp PRO "
+          "nas próximas versões.", servico="whatsapp"),
+    Opcao("chamada_grupo_video_whatsapp",
+          "Vídeo nas chamadas em grupo do WhatsApp",
+          CATEGORIA_EXPERIMENTAL, False,
+          "Experimental. Deixa ligar e entrar com vídeo nas chamadas em grupo "
+          "comuns (Chamadas, Ligar com vídeo, numa conversa de grupo; e ao "
+          "atender o convite de uma chamada de vídeo em grupo): a câmera "
+          "funciona como numa chamada de vídeo, e o vídeo de cada pessoa "
+          "chega numa imagem só, em grade. Precisa das caixas das chamadas "
+          "em grupo e de entrar em chamadas que já começaram marcadas. As "
+          "chamadas por link já levam vídeo sem esta caixa. Se o "
+          "desempenho não for satisfatório, o recurso pode sair do "
+          "TeleZapp PRO nas próximas versões.", servico="whatsapp"),
+    Opcao("chamada_em_andamento_whatsapp",
+          "Entrar em chamadas em grupo do WhatsApp que já começaram",
+          CATEGORIA_EXPERIMENTAL, False,
+          "Experimental. Quando chega o convite de uma chamada em grupo, mesmo "
+          "sem você atender, o TeleZapp PRO guarda: enquanto a chamada durar, o "
+          "botão da conversa do grupo vira Entrar na chamada em "
+          "andamento. Só vale para chamadas cujo convite chegou com o "
+          "TeleZapp PRO aberto. Precisa da caixa das chamadas em grupo marcada. "
+          "Se o desempenho não for satisfatório, o recurso pode sair do "
+          "TeleZapp PRO nas próximas versões.", servico="whatsapp"),
+    Opcao("chamada_adicionar_whatsapp",
+          "Adicionar participantes a uma chamada do WhatsApp",
+          CATEGORIA_EXPERIMENTAL, False,
+          "Experimental. Com uma chamada em andamento, liga o botão Adicionar "
+          "participantes na janela da chamada (e o item do menu Chamadas). "
+          "Numa chamada em grupo, oferece os membros do grupo que ainda não "
+          "entraram; quem já foi chamado e não entrou é chamado de novo. "
+          "Numa chamada individual, oferece os seus contatos salvos, e a "
+          "chamada passa a ter várias pessoas, como no WhatsApp. Se o "
+          "desempenho não for satisfatório, o recurso pode sair do TeleZapp PRO "
+          "nas próximas versões.", servico="whatsapp"),
+    Opcao("enquetes_avancadas_whatsapp",
+          "Enquetes avançadas do WhatsApp",
+          CATEGORIA_EXPERIMENTAL, False,
+          "Experimental. Na janela Nova enquete, num chat do WhatsApp, "
+          "aparecem mais opções: quiz (com uma resposta certa), ocultar "
+          "quem votou, permitir que os participantes acrescentem opções e "
+          "um prazo para encerrar. A enquete sai no formato novo do "
+          "WhatsApp (o mesmo que o aplicativo do celular usa para esses "
+          "tipos). Se o WhatsApp não aceitar, a enquete pode chegar sem "
+          "essas características; avise-nos se isso acontecer. Receber e "
+          "ver esses tipos de enquete funciona sempre, com ou sem a caixa.",
+          servico="whatsapp"),
+    Opcao("chamada_por_link_whatsapp",
+          "Chamadas por link do WhatsApp",
+          CATEGORIA_EXPERIMENTAL, False,
+          "Experimental. Entre em uma chamada a partir de um link "
+          "call.whatsapp.com: ao abrir o link de uma mensagem (Enter na "
+          "mensagem, Abrir link) ou pelo item Entrar em chamada por link, "
+          "no menu Chamadas, o TeleZapp PRO entra na chamada. Se o anfitrião "
+          "exigir aprovação, você fica na sala de espera até ele deixar "
+          "entrar. O item Criar link de chamada, no mesmo menu, cria um "
+          "link de voz ou de vídeo para você mandar a outras pessoas. Nos "
+          "links de vídeo (e nos de voz, se você ligar a câmera) a sua "
+          "câmera e a tela podem ser enviadas, e o vídeo de quem está na "
+          "chamada aparece numa grade só. A câmera sempre começa desligada. "
+          "Se você administra o link, o menu Chamadas tem a Sala de espera "
+          "(deixar entrar ou recusar, com aviso falado de quem pede para "
+          "entrar) e a opção de exigir aprovação; qualquer pessoa pode "
+          "reagir e levantar a mão, e o TeleZapp PRO avisa quando outros fazem "
+          "isso ou compartilham a tela. "
+          "Desmarcada, o link abre no navegador, como antes. Se o "
+          "desempenho não for satisfatório, o recurso pode sair do "
+          "TeleZapp PRO nas próximas versões.", servico="whatsapp"),
+    Opcao("chat_de_voz_iniciar",
+          "Poder iniciar um chat de voz em grupos e canais do Telegram",
+          CATEGORIA_EXPERIMENTAL, False,
+          "Experimental. Liga o item Iniciar um chat de voz nesta conversa, "
+          "no menu Chamadas, para criar um chat de voz onde ainda não há "
+          "nenhum. Isso avisa os membros do grupo ou canal, por isso o "
+          "TeleZapp PRO sempre pergunta antes; só administradores podem. Precisa "
+          "da caixa do chat de voz marcada. Se o desempenho não for "
+          "satisfatório, o recurso pode sair do TeleZapp PRO nas próximas "
+          "versões.", servico="telegram"),
+    Opcao("chat_de_voz_video",
+          "Mostrar o vídeo e a tela compartilhada dos chats de voz e lives",
+          CATEGORIA_EXPERIMENTAL, False,
+          "Experimental. Pede ao Telegram também a imagem (câmera e tela "
+          "compartilhada) de quem aparecer no chat de voz ou na live, e a "
+          "mostra na janela do chat de voz. Gasta mais do computador e da "
+          "internet, e vale na próxima vez que você entrar. O som funciona "
+          "igual com ou sem esta caixa. Precisa da caixa do chat de voz "
+          "marcada. Se o desempenho não for satisfatório, o recurso pode "
+          "sair do TeleZapp PRO nas próximas versões.", servico="telegram"),
+    Opcao("como_me_chamar", "Como me chamar nas mensagens", "Mensagens", "",
           "O nome que aparece no lugar de Você quando o autor é você: nas "
           "mensagens, na lista de conversas, nas reações, nos votos, na busca "
           "e nas conversas salvas. Vale só neste computador; quem recebe não "
@@ -397,6 +563,21 @@ OPCOES = (
           "Fala as mensagens novas também quando você está em outro "
           "programa ou com a janela do TeleZapp PRO minimizada, de qualquer "
           "conversa. Não depende dos sons.",
+          grupo="Conteúdo falado"),
+    Opcao("falar_voz_preparando",
+          "Falar 'Preparando' ao gravar por mais de 20 segundos", "Interface",
+          True,
+          "Ao parar uma gravação de mais de 20 segundos, fala 'Preparando a "
+          "gravação de 0:30...' enquanto o áudio é convertido. Desmarcada, a "
+          "conversão continua em segundo plano e a gravação sai sozinha, só "
+          "que em silêncio. Não muda os sons nem o envio.",
+          grupo="Conteúdo falado"),
+    Opcao("falar_voz_enviada",
+          "Falar 'Enviando mensagem de voz' depois de enviar", "Interface",
+          True,
+          "Depois de enviar uma mensagem de voz, fala 'Enviando mensagem de "
+          "voz, 174 KB'. Desmarcada, a mensagem sai sem esse anúncio. Não muda "
+          "o que é falado ao enviar fotos, vídeos ou outros arquivos.",
           grupo="Conteúdo falado"),
     Opcao("confirmar_envio", "Falar mensagem enviada", "Interface", False,
           "Fala Enviada depois que uma mensagem sai.",
@@ -462,6 +643,15 @@ OPCOES = (
           "Com a autenticação ao abrir ligada, usa o Windows Hello deste "
           "computador em vez de pedir o PIN do TeleZapp PRO. Desmarcada, pede "
           "sempre o PIN do TeleZapp PRO."),
+    Opcao("limpar_manter_favoritas",
+          "Manter as mensagens favoritas ao limpar a conversa",
+          "Privacidade", True,
+          "Ao limpar uma conversa pelo item do menu \"Limpar a conversa "
+          "(aqui e no celular)\", ou várias marcadas de uma vez, as "
+          "mensagens favoritas (e as mídias delas) não são apagadas, como já "
+          "acontece na janela Limpar mídias e mensagens (o botão \"Limpar a "
+          "conversa...\" dos Detalhes). Desmarcada, a limpeza apaga tudo, "
+          "inclusive as favoritas."),
     Opcao("manter_apagadas",
           "Manter as mensagens que quem enviou apagar para todos",
           "Privacidade", False,
@@ -474,15 +664,28 @@ OPCOES = (
           "chegar depois de marcar; o que já foi apagado não volta. As "
           "mensagens que você mesmo apaga continuam sendo apagadas."),
     Opcao("manter_apagadas_no_celular",
-          "Manter no computador o que eu apagar no WhatsApp do celular",
+          "Manter no computador o que eu apagar no serviço",
           "Privacidade", False,
-          "Marcada, as mensagens e conversas que você apagar no WhatsApp do "
-          "celular, ou em outro aparelho, continuam neste computador, com as "
-          "mídias já baixadas. Uma mensagem sua apagada para todos fica "
-          "marcada como apagada pelo autor. Desmarcada, o que você apaga lá "
-          "também é apagado aqui. O que você apaga pelo próprio TeleZapp PRO "
-          "continua sendo apagado neste computador. Só vale para o que for "
-          "apagado depois de marcar; o que já saiu não volta."),
+          "Marcada, as mensagens e conversas que você apagar direto no "
+          "serviço (no celular, na conta ou em outro aparelho) continuam "
+          "neste computador, com as mídias já baixadas. Uma mensagem sua "
+          "apagada para todos fica marcada como apagada pelo autor. "
+          "Desmarcada, o que você apaga lá também é apagado aqui. O que "
+          "você apaga pelo próprio TeleZapp PRO continua sendo apagado neste "
+          "computador. Só vale para o que for apagado depois de marcar; o "
+          "que já saiu não volta."),
+    Opcao("apagar_dos_silenciados",
+          "Ao silenciar um participante, apagar as mensagens dele também",
+          "Privacidade", False,
+          "Marcada, silenciar um participante de um grupo (menu da "
+          "mensagem) apaga as mensagens dele, as que já estão aqui e as que "
+          "chegarem depois, sem avisar. No WhatsApp elas saem também do "
+          "celular, como \"apagar para mim\": só a sua conta é afetada e os "
+          "outros membros do grupo não ficam sabendo. No Telegram saem só "
+          "do TeleZapp PRO, porque lá apagar em grupo grande é para todos. Ao "
+          "silenciar, o TeleZapp PRO pede confirmação, e as mensagens apagadas "
+          "não voltam, mesmo que você deixe de silenciar a pessoa. "
+          "Desmarcada, silenciar só esconde as mensagens deste computador."),
     Opcao("verificar_atualizacoes",
           "Avisar quando houver versão nova do TeleZapp PRO", "Atualizações",
           True,
@@ -587,6 +790,28 @@ OPCOES = (
           "avisa quando encontra alguma. O celular precisa estar ligado e "
           "com internet. Desmarcada, só a busca que você pede em Buscar "
           "mensagens que faltam no celular."),
+    Opcao("falar_fim_da_busca_sozinha",
+          "Falar quando a busca sozinha de mensagens terminar", "Interface",
+          True,
+          "Ao reconectar, o TeleZapp PRO busca no celular as mensagens que "
+          "faltam, uma conversa de cada vez. Marcada, ele fala quando a "
+          "busca acaba em todas as conversas, dizendo quantas mensagens "
+          "encontrou ou que não faltava nenhuma. Desmarcada, o aviso "
+          "aparece só na barra de status e no registro.",
+          grupo="Conteúdo falado"),
+    Opcao("compartilhar_uso",
+          "Compartilhar informações de uso com o desenvolvedor", "Avançado",
+          False,
+          "Ajuda a saber quais recursos ficam lentos ou dão erro em outros "
+          "computadores. Marcada, o TeleZapp PRO envia, no máximo uma vez por "
+          "dia, só números: versão do programa e do Windows, leitor de tela, "
+          "quantas contas de cada serviço, faixa de quantidade de conversas, "
+          "recursos experimentais ligados, tempo de abertura e do F5, e o "
+          "nome e o tempo das ações da janela que demoraram ou deram erro. "
+          "Nunca vão mensagens, nomes, telefones, arquivos nem registros "
+          "(logs). O identificador é sorteado e não tem ligação com contas. "
+          "Para ver o texto exato, use Ajuda, Ver o que o compartilhamento "
+          "de uso envia. Desmarcada, nada é enviado."),
     Opcao("manter_posicao_fixadas", "Manter a posição das conversas fixadas",
           "Interface", False,
           "Marcada, as conversas fixadas ficam no topo da lista sempre na "
@@ -621,6 +846,31 @@ OPCOES = (
           "Faz o TeleZapp PRO aparecer entre as opções do Windows para abrir links "
           "tg:// e whatsapp://. Quem abre continua sendo o programa que você "
           "escolheu: troque em Configurações do Windows, Aplicativos padrão."),
+    Opcao("avisar_pedidos_de_entrada",
+          "Avisar pedidos de entrada nos meus grupos", "Mensagens", False,
+          "Nos grupos do WhatsApp em que você é administrador e que exigem "
+          "aprovação, o TeleZapp PRO olha se há pedidos de entrada esperando: "
+          "ao abrir e, depois, de tempos em tempos (veja o intervalo "
+          "abaixo). Ao abrir, mostra uma janela de aviso com quantos pedidos "
+          "esperam e em quais grupos; depois, só quando chegar pedido novo. "
+          "A janela pergunta se você quer ver os pedidos agora; a lista "
+          "continua em Detalhes do grupo. Desmarcada, o TeleZapp PRO não "
+          "consulta nada."),
+    Opcao("pedidos_de_entrada_intervalo",
+          "Intervalo da consulta de pedidos de entrada", "Mensagens", 15,
+          "De quanto em quanto tempo consultar os pedidos, enquanto o "
+          "TeleZapp PRO estiver aberto.",
+          escolhas=((5, "5 minutos"), (15, "15 minutos"), (30, "30 minutos"),
+                    (60, "1 hora"))),
+    Opcao("avisar_disco_externo",
+          "Avisar quando os dados estão em disco externo", "Sistema", True,
+          "Se a pasta de dados do TeleZapp PRO está em um pendrive, disco "
+          "externo (USB) ou disco de rede, mostra ao abrir um aviso com os "
+          "cuidados para não danificar o banco de conversas: fechar o "
+          "TeleZapp PRO antes de ejetar o disco, não deixar o computador "
+          "suspender com o programa aberto e usar Backup e Restaurar para "
+          "levar os dados para outro lugar. Desmarque para não ver mais "
+          "esse aviso."),
     Opcao("iniciar_com_windows", "Abrir o TeleZapp PRO ao entrar no Windows",
           "Sistema", False,
           "Abre o TeleZapp PRO sozinho quando você entra na sua conta do "
@@ -723,10 +973,11 @@ OPCOES = (
           "nos detalhes e nas conversas salvas.",),
     Opcao("mostrar_avisos_de_membros",
           "Mostrar os avisos de entrada e saída de membros", "Mensagens", True,
-          "Nos grupos do Telegram, mostra na lista de mensagens quem entrou, "
-          "saiu, foi adicionado ou removido. Esses avisos não tocam som nem são "
-          "falados ao chegar. Desmarcada, ficam escondidos, mas o Telegram "
-          "ainda pode contá-los como não lidas ao abrir o programa."),
+          "Nos grupos do Telegram e do WhatsApp, mostra na lista de mensagens "
+          "quem entrou, saiu, foi adicionado ou removido. Esses avisos não "
+          "tocam som nem são falados ao chegar. Desmarcada, ficam escondidos, "
+          "mas o Telegram ainda pode contá-los como não lidas ao abrir o "
+          "programa."),
     Opcao("falar_descricoes", "Falar a descrição de cada opção",
           "Interface", True,
           "Na janela de configurações, o TeleZapp PRO fala a explicação de cada "
@@ -798,6 +1049,17 @@ OPCOES = (
           "continuam na lista. Chamadas e os sons da própria gravação "
           "seguem normais.",
           grupo="Gravação"),
+    Opcao("calar_avisos_em_chamada",
+          "Calar os avisos de mensagens durante uma chamada",
+          "Mídias", False,
+          "Enquanto você está numa chamada (conectando ou conversando), o "
+          "TeleZapp PRO não toca os sons nem fala os avisos de mensagens novas, "
+          "reações, votos de enquete e mensagens editadas ou apagadas. Serve "
+          "para a outra pessoa não ouvir os bips quando você compartilha o "
+          "som do computador. Os avisos que chegam nesse tempo não são "
+          "repetidos depois; as mensagens continuam na lista. O toque e os "
+          "sons da própria chamada seguem normais.",
+          grupo="Chamadas de voz e vídeo"),
     Opcao("volume_gravacao", "Volume da gravação, em porcentagem",
           "Mídias", 100,
           "Aumenta ou diminui o volume do que é gravado: microfone, som do "
@@ -828,10 +1090,23 @@ OPCOES = (
     Opcao("audio_janela", "Ao tocar um áudio ou mensagem de voz", "Mídias",
           "sem",
           "Só tocar começa a tocar sem abrir janela: Enter de novo pausa e "
-          "continua, e Esc para. O player em janela tem avançar, voltar e "
-          "posição.",
+          "continua, e Esc para o áudio conforme a opção Esc para o "
+          "áudio em reprodução. O player em janela tem avançar, "
+          "voltar e posição.",
           (("sem", "Só tocar, sem janela"),
            ("janela", "Abrir a janela do player")),
+          grupo="Reprodução de áudio"),
+    Opcao("esc_para_audio", "Esc para o áudio em reprodução", "Mídias",
+          "lista",
+          "Com um áudio ou mensagem de voz tocando sem janela, o primeiro "
+          "Esc para o áudio e o seguinte faz o que faria normalmente, como "
+          "sair da conversa. Só na lista de mensagens: vale na lista e nos "
+          "botões depois dela. Em qualquer parte da janela: vale também na "
+          "caixa de texto, na lista de conversas e nos outros campos. "
+          "Nunca: o Esc não para o áudio.",
+          (("lista", "Só na lista de mensagens"),
+           ("janela", "Em qualquer parte da janela"),
+           ("nunca", "Nunca")),
           grupo="Reprodução de áudio"),
     Opcao("enter_audio", "O que o Enter faz numa mensagem de voz ou áudio", "Mídias",
           "abrir", "O que o Enter faz numa mensagem de voz ou áudio. "
@@ -870,7 +1145,8 @@ OPCOES = (
           "janela). Todos da conversa: toca o próximo áudio, pulando as "
           "mensagens que não são áudio. Só os seguidos: toca os áudios um "
           "depois do outro e para na primeira mensagem que não for áudio, "
-          "como um texto ou uma foto. Baixa antes, se preciso. Esc para.",
+          "como um texto ou uma foto. Baixa antes, se preciso. Esc para "
+          "o áudio conforme a opção Esc para o áudio em reprodução.",
           (("sim", "Tocar todos os áudios da conversa em sequência"),
            ("bloco", "Tocar só os áudios seguidos, até uma mensagem que "
                      "não seja áudio"),
@@ -892,6 +1168,13 @@ OPCOES = (
               0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75,
               3.0)),
           grupo="Reprodução de áudio"),
+    Opcao("volume_reproducao", "Volume da reprodução, em porcentagem",
+          "Mídias", 100,
+          "Volume do controle que abre com o foco em vídeos e áudios "
+          "tocados com janela (setas para cima e para baixo mudam) e das "
+          "mensagens de voz tocadas sem janela. Muda de 5 em 5% pelos atalhos "
+          "do menu Mídias. Guardado para as próximas reproduções.",
+          numero=(0, 100), grupo="Reprodução de áudio"),
     Opcao("falar_pulo_audio",
           "Falar o ponto do áudio ao avançar ou voltar com as teclas",
           "Mídias", True,
@@ -954,6 +1237,19 @@ OPCOES = (
           "último. Desmarcada, a seleção fica onde você deixou. Só vale se a "
           "conversa dos áudios estiver aberta.",
           grupo="Sequência de áudio"),
+    Opcao("chamada_janela_ao_tocar", "Abrir a janela da chamada quando "
+          "alguém me ligar", "Mídias", True,
+          "Marcada, ao receber uma chamada o TeleZapp PRO abre a janela da "
+          "chamada e põe o foco no botão Atender: se você estiver digitando, "
+          "a barra de espaço ou o Enter podem atender sem querer. Desmarcada, "
+          "a janela não abre e o foco não sai de onde está: o TeleZapp PRO toca e "
+          "diz quem está ligando, e você atende ou recusa pelos atalhos "
+          "Atender a chamada que está tocando e Recusar a chamada que está "
+          "tocando, em Configurações, Atalhos, categoria Chamadas. A janela "
+          "abre depois que você atende. Sem um atalho de atender escolhido, a "
+          "janela abre mesmo assim, senão não haveria como atender. Vale "
+          "para as chamadas que chegarem depois de mudar.",
+          grupo="Chamadas de voz e vídeo", servico="whatsapp,telegram"),
     Opcao("chamada_eco", "Cancelar o eco nas chamadas de voz", "Mídias", True,
           "Quando você ouve a chamada pelo alto-falante, o microfone capta "
           "a voz da outra pessoa e ela se ouve de volta. Marcada, o TeleZapp PRO "
@@ -1218,6 +1514,10 @@ OPCOES = OPCOES + _opcoes_de_ia()
 # Fica na tela de Sons (uma caixa so, que toca o tom ao escolher); aqui para
 # a busca achar. O tom e feito pelo programa, nao e um arquivo do pacote.
 OPCOES = OPCOES + (
+    Opcao("sons_sem_cortar", "Não cortar os sons dos avisos", "Sons", False,
+          "Quando chega uma mensagem enquanto outro aviso está tocando, o som "
+          "novo toca junto com o anterior, sem cortá-lo. Desligada, o som novo "
+          "toma o lugar do anterior, como antes."),
     Opcao("tom_de_chamada", "Tom de chamada feita", "Sons", "europa",
           "O tom que você ouve enquanto espera a outra pessoa atender, "
           "repetido até ela atender. Europa: 425 Hz, 1 segundo de tom e 3 de "
@@ -1280,6 +1580,16 @@ OPCOES = OPCOES + (
           "busca, de sair de um grupo pelos detalhes e de seguir ou deixar "
           "de seguir um canal. Desmarcada, faz na hora.",
           grupo="Confirmações"),
+    Opcao("falar_aviso_estado_celular",
+          "Falar o aviso para abrir o WhatsApp quando o celular não manda o estado",
+          "Interface", True,
+          "Quando as mudanças feitas no celular (favoritar, apagar, "
+          "silenciar, arquivar) deixam de chegar porque o celular não "
+          "mandou a cópia do estado, o TeleZapp PRO fala que é preciso abrir o "
+          "WhatsApp no celular por um minuto. Desmarcada, o aviso não é "
+          "falado: aparece só na barra de status e no registro, e o "
+          "TeleZapp PRO continua tentando de novo sozinho.",
+          grupo="Conteúdo falado", servico="whatsapp"),
     Opcao("confirmar_bloqueio",
           "Perguntar antes de bloquear ou desbloquear contatos",
           "Interface", True,
@@ -1292,6 +1602,36 @@ OPCOES = OPCOES + (
           "Pergunta antes de remover alguém dos contatos do TeleZapp PRO, de "
           "remover um participante de um grupo e de recusar pedidos de "
           "entrada. Desmarcada, faz na hora.", grupo="Confirmações"),
+    Opcao("abrir_links_em", "Ao abrir um link", "Interface", "interno",
+          "Por onde abrir os links http e https das mensagens, dos botões e "
+          "dos robôs. Navegador interno: a janela do TeleZapp PRO, como sempre. "
+          "Navegador padrão: o que está definido no Windows. Perguntar: abre "
+          "uma lista com o navegador interno, o padrão e os navegadores "
+          "instalados no computador, e você escolhe a cada link (nela dá "
+          "para marcar Lembrar). Navegador escolhido: sempre o que você "
+          "marcou para lembrar na pergunta. Os links do Telegram e do "
+          "WhatsApp continuam sendo abertos pelo TeleZapp PRO.",
+          escolhas=(("interno", "Navegador interno do TeleZapp PRO"),
+                    ("padrao", "Navegador padrão do Windows"),
+                    ("perguntar", "Perguntar a cada link"),
+                    ("escolhido", "Sempre o navegador que escolhi na "
+                     "pergunta")),
+          grupo="Navegador interno"),
+    Opcao("abrir_links_navegador", "Navegador escolhido para os links",
+          "Interface", "",
+          "Caminho do navegador lembrado na pergunta de por onde abrir os "
+          "links.", texto=True),
+    Opcao("navegador_lembrar_sites",
+          "Navegador interno: lembrar o que foi feito em cada site",
+          "Interface", True,
+          "O navegador interno guarda, para cada site, a exibição de celular "
+          "ou de computador, o que você marcou e preencheu nos formulários e "
+          "as senhas que você mandar guardar (cifradas, só neste computador, a "
+          "não ser que você crie a frase no botão logo abaixo, para levar "
+          "tudo junto na cópia portátil). "
+          "Desmarcada, não guarda nem preenche nada. Ao desmarcar, o TeleZapp PRO "
+          "pergunta se apaga o que já foi guardado.",
+          grupo="Navegador interno"),
 )
 
 
@@ -1347,12 +1687,22 @@ def buscar_opcoes(texto):
     return achadas
 
 
-# Opcoes que ficam na janela Gerenciar contas, nao em Configuracoes
-OPCOES_DE_GERENCIAR_CONTAS = ("contas_em_pastas", "contas_pasta")
+# Opcoes que ficam em outra janela (Gerenciar contas e Contatos), nao em
+# Configuracoes. Continuam em OPCOES para ter o padrao e ser gravadas.
+OPCOES_DE_GERENCIAR_CONTAS = ("contas_em_pastas", "contas_pasta",
+                              "trazer_contatos_ao_abrir",
+                              "ocultar_contatos_duplicados",
+                              # guardada pela pergunta de por onde abrir links
+                              "abrir_links_navegador")
 
 
 PADROES = {o.chave: o.padrao for o in OPCOES}
 PADROES.update({
+    "uso_resposta": "",        # "sim", "nao" (tocou no botao) ou "" (Esc)
+    "uso_versao_perguntada": "",   # versao em que a pergunta foi feita
+    "uso_pergunta_em": 0.0,    # quando a pergunta foi feita (sem resposta)
+    "uso_id": "",              # identificador anonimo sorteado (nucleo/uso.py)
+    "uso_ultimo_envio": 0.0,   # quando o ultimo resumo foi aceito
     "estilo": 1,             # antigo "Como cada mensagem e lida"; so migra
     "atalhos": {},           # funcao -> combinacao escolhida ("" = sem atalho)
     "participantes_silenciados": {},  # ver nucleo/silenciados.py
@@ -1364,8 +1714,10 @@ PADROES.update({
     "ia_ordem": {},          # tarefa -> provedores ligados, na ordem de tentativa
     "ia_lista_modelos": {},  # provedor -> modelos que ele ofereceu
     "ia_modelos": {},        # provedor -> modelo escolhido ("" = o padrao)
-    "pacote_de_sons": "padrao",   # padrao, telezapp ou p:<nome>
+    "ia_url_personalizada": "",   # endereco do provedor personalizado (https)
+    "pacote_de_sons": "diversos",   # padrao, telezapp, diversos ou p:<nome>
     "sons_desativados": {},      # pacote -> eventos sem som
+    "sons_sem_cortar": False,    # avisos juntos tocam ao mesmo tempo
     "lista_conversas": {"ordem": ["nome", "servico", "nao_lidas", "previa",
                                   "estado", "reacoes", "quem_reagiu"],
                         "ocultos": ["previa", "estado", "reacoes",
@@ -1391,10 +1743,16 @@ PADROES.update({
     "telegram_api_hash": "",
     "filtro_conversas": "todas",   # tipo escolhido na janela principal
     "filtro_conta": "todas",       # servico ou conta escolhido nela
-    # o que o aviso falado de mensagem nova diz (nucleo/aviso_de_nova.py)
-    "aviso_nova": {"ordem": ["inicio", "conversa", "servico", "conta",
-                             "autor", "hora", "conteudo"],
-                   "ocultos": ["servico", "conta"]},
+    "filtro_pasta": {},            # conta -> pasta (ou lista) escolhida
+    # o que o aviso falado de mensagem nova diz (nucleo/aviso_de_nova.py):
+    # um bloco por tipo de conversa, todos com o mesmo modelo de fabrica
+    "aviso_nova": {"tipos": {t: {
+        "ordem": ["inicio", "conversa", "servico", "conta", "autor", "hora",
+                  "conteudo"],
+        "ocultos": ["servico", "conta"],
+        "modelo": "$New em $conversation_out. "
+                  "$Sender_Name, $Time, $Content"}
+        for t in ("privada", "grupo", "canal")}},
 })
 
 

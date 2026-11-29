@@ -890,7 +890,7 @@ eonize-0.5.2-chamadas-antes-do-log`). Quem rodar o TeleZapp pelo código precisa
 ## Versão 2026.10.24.1 (24/10/2026): ferramentas de grupo do WhatsApp
 
 - Pedido do responsável: o que o WinZapp tem em grupos e o TeleZapp não tem, feito em paralelo ("se foi possível para o TeleZapp deve ser possível para o WinZapp"). Auditoria primeiro: o TeleZapp já tinha detalhes, membros, promover/rebaixar/remover/adicionar por telefone, nome, descrição, só administradores enviam/editam, link (numa caixa de mensagem), sair, grupos em comum, criar grupo/comunidade e entrar pelo botão da mensagem. Faltavam: pedidos de entrada (listar, aprovar, recusar), foto do grupo (ver e trocar), convite com QR Code, entrar por link digitado e adicionar uma pessoa a um grupo pela conversa dela. Todos feitos. O TeleZapp não mostrava nenhuma foto de perfil, só trocava a própria.
-- Não viável hoje: modo de aprovação de entrada e "só administradores adicionam membros" (o `GroupInfo` do neonize não tem os campos nem há função que os mude; exigem mexer na DLL); remover a foto do grupo (o neonize não documenta foto vazia; não tentado).
+- Aprovação de entrada: feita em 20/11 (função `set_group_join_approval_mode` do neonize 0.10 + leitura pela `GroupSettings` da DLL do TeleZapp); "só administradores adicionam membros" ainda não está na janela (a função `set_group_member_add_mode` existe); remover a foto do grupo (o neonize não documenta foto vazia; não tentado).
 - Aprovar e recusar usam `client.update_group_request_participants`, só existente na DLL de teste `0.5.2-winzapp-teste.2` (contrato combinado com a sessão que a recompila). Sem a função, a mensagem diz que precisa da DLL de teste nova; a lista de pedidos funciona com o neonize atual. **Correção (24/10/2026):** o pacote da Release 2026.10.24.1 leva a DLL nova (o empacotador copia o neonize do `venv`; conferido no `TeleZapp.zip`: SHA-256 `51f845e3…`, com a função), então aprovar e recusar funcionam para quem baixa o exe; o aviso só aparece rodando pelo código-fonte com o neonize oficial. A primeira versão das notas da Release e das novidades dizia o contrário.
 - Sem opção nova em `config.OPCOES` (nada ajustável); o item de menu "Entrar em um grupo por link" nasce sem combinação de teclas.
 - **Não verificado ao vivo:** nada disto foi visto com conta real, só testes automáticos com cliente simulado. A conferir: a foto baixar e abrir; trocar a foto do grupo; o QR salvo ser lido pelo celular; o pedido de entrada aparecer com nome e telefone e, com a DLL nova, aprovar e recusar.
@@ -1327,3 +1327,324 @@ Retorno (11/11/2026, à tarde): canais e grupos com tópicos. Canais: o Telethon
 ## Em preparo, depois da 2026.11.15.0
 
 - **Trancadas sumiam ao usar caixas nativas (16/11/2026):** a pergunta de ortografia ao enviar ("Corrigir / Enviar assim mesmo", `wx.MessageDialog` com rótulos, que vira TaskDialog nativo) e os seletores de arquivo davam `None` em `wx.GetActiveWindow()`, que só enxerga janelas do wx; o vigia de "esconder ao sair da janela" achava que a pessoa saiu e escondia as trancadas (ciclo: digitar o código, enviar, sumir). `_app_ativo` agora, se o wx não acha janela, compara o processo da janela em primeiro plano (`GetForegroundWindow`) com o do TeleZapp. **Confirmado ao vivo pelo responsável (16/11):** janelas abertas dentro do TeleZapp não escondem mais as trancadas. Sem commit. Correção interna: fora das novidades (ou uma linha curta, se ele quiser).
+- **Janela de progresso do envio de arquivos grandes (16/11/2026):** o responsável sentiu falta da janela. O código da janela já existia (`_barra_de_transferencia`, abre depois de 1 s) e o log mostrou o motivo: o avanço do upload ficava em 0 o tempo todo (205 MB em 12 s, "último valor lido 0"). Causa na DLL: `EncryptStream` grava por `WriteAt`, que passava direto ao `*os.File` embutido no contador. Corrigido em `transferencias.go` (`WriteAt` e `WriteTo`), com teste Go; DLL nova compilada, **ainda não instalada nem vista ao vivo**. Só vale para o WhatsApp com 8 MB ou mais (`LIMITE_ENVIO_POR_ARQUIVO`); abaixo disso o envio é de uma vez, sem avanço. Telegram já tinha progresso. O envio não tem botão Cancelar (a DLL tem `TransferCancel`, o lado Python não o usa no envio): pendente, só se ele pedir.
+- **Chat de voz de grupo e lives do Telegram: levantamento (16/11/2026, sem código):** o responsável pediu para ver o que falta. O py-tgcalls 3.0 já faz os dois: `play(chat_id, ..., GroupCallConfig(auto_start=False))` entra no chat de voz (id negativo, o mesmo `str(utils.get_peer_id(...))` que o TeleZapp usa em `conversa_id`), `get_participants` e o evento `UpdatedGroupCallParticipant` (entrou, saiu, mudo, mão levantada, volume), `ChatUpdate` (chat de voz fechado/iniciado), e o modo `ConnectionMode.STREAM` baixa os segmentos da live por `upload.getFile(InputGroupCallStream)` (`download_stream`, `get_stream_timestamp`). O que falta é nosso: (1) o provedor recusa `chat < 0` em `_comando_de_chamada`; (2) saber se há chat de voz ativo (`full_chat.call` do `GetFullChannel`/`GetFullChat`, mais `GetGroupCall` para título, `rtmp_stream`, `schedule_date`, `participants_count`) e ouvir `UpdateGroupCall`; (3) eventos e janela de participantes (a `EstadoChamada` é de uma pessoa só); (4) mão levantada, que o py-tgcalls não expõe (`EditGroupCallParticipantRequest(raise_hand=True)` direto pelo Telethon) e quem está falando (`active_date` dos updates, também direto). Não verificado, só ao vivo: a mistura do áudio dos participantes na saída (`record`), os quadros de vídeo no modo STREAM e a entrada só como ouvinte (sem microfone). Teste: live pública de canal (uma conta basta); chat de voz com participantes precisa de segunda conta, porque a mesma conta entrando de dois aparelhos derruba um deles.
+- **Chat de voz de grupo e lives do Telegram, implementado como recurso experimental (16/11/2026):** em vez de um experimento separado (dependeria de provocar eventos ao vivo), o recurso entra no app, desligado, numa categoria nova das Configurações, **Recursos experimentais**. Regra do responsável: toda caixa dessa categoria, ao ser marcada, mostra uma janela que só fecha com OK dizendo que é experimental e que pode sair do TeleZapp nas próximas versões se o desempenho não for satisfatório. Escopo da 1ª fase: só áudio, sem criar chat de voz. A 2ª fase (mesmo dia, a pedido) acrescentou, cada uma atrás da sua caixa na mesma categoria: quem está falando, aviso de chat de voz iniciado com marca na lista de conversas e vídeo (câmera e tela). A 3ª fase, também a pedido, incluiu o que tinha ficado fora: iniciar um chat de voz (caixa própria; a janela pergunta sempre, porque avisa os membros) e mandar a nossa câmera, tela e som do computador (mesmas rotinas das chamadas 1 a 1, por adaptador). Não sobrou nada fora do escopo; o que falta é teste ao vivo.
+- **Chamadas em grupo do WhatsApp e "adicionar participante" (16/11/2026):** a pedido do responsável, como recurso experimental e olhando o WinZapp, que já faz tudo isso. Resposta à dúvida dele: "Adicionar participantes" existe nos DOIS casos no WinZapp, em chamada de grupo (oferece os membros que ainda não entraram) e em chamada individual (oferece os contatos salvos e a chamada vira multiparte). O WinZapp também descobre chamadas em andamento guardando os convites que chegaram e perguntando ao servidor ("lobby") se ainda duram; não lista chamadas iniciadas com o programa desligado. Regras copiadas dele: limite de 32 participantes para ligar, convite repetido para quem foi chamado e não entrou, vídeo de grupo só entrando com a câmera desligada (aqui o grupo é só voz). Três caixas separadas em Recursos experimentais (ligar para grupo e receber; entrar em andamento; adicionar participantes). Fora do escopo desta fase: vídeo em grupo e a lista de chamadas em andamento fora da conversa. Sem teste ao vivo. Ao entrar vai mudo; live e canal de transmissão só ouvem. Sem teste ao vivo: ver o CHANGELOG. Se o desempenho ou o funcionamento não forem bons, retirar o recurso (a caixa, `provedores/chat_de_voz_telegram.py`, `nucleo/chat_de_voz.py`, `interface/chat_de_voz.py` e os trechos em `janela.py`).
+
+- **Filtros personalizados: Contém, Não contém e Editar filtro (17/11/2026):** até aqui o filtro só somava condições. Agora cada filtro tem o que contém (como antes) e o que não contém (`nao_contas`, `nao_tipos`; a conversa que casa com qualquer item sai). No formulário há os botões Contém e Não contém, que abrem cada um a janela com as listas; o botão Editar filtro reabre o formulário preenchido e mantém id e posição. As chaves novas só são gravadas quando há algo marcado (filtros e backups antigos ficam iguais); "Todas" não entra em Não contém; o mesmo item nos dois lados é recusado. **Aprovada ao vivo pelo responsável em 17/11/2026** (janela nova dos filtros personalizados). Sem commit.
+- **Aviso "abra o WhatsApp" do estado do celular (17/11/2026):** opção nova "Falar o aviso para abrir o WhatsApp quando o celular não manda o estado" (Interface, Conteúdo falado, ligada). Desmarcada, o aviso fica só na barra de status e no log; as novas tentativas seguem. Sem teste ao vivo.
+- **Segunda chamada com outra em andamento, experimental (17/11/2026):** a pedido do responsável, depois de ver como os apps oficiais tratam (WhatsApp: espera de chamada com Recusar e "Encerrar e aceitar", sem colocar em espera; Telegram: a API só tem "ocupado", sem tela de espera confirmada). Antes, o TeleZapp recusava a segunda chamada em silêncio nos dois serviços. Agora, com a caixa "Aviso de segunda chamada (chamada em espera)" em Recursos experimentais (desligada), o provedor guarda a oferta (um só por vez, sem grupo) e publica `ChamadaEmEspera`; a janela abre `DialogoChamadaEmEspera` (sem bloqueio, foco em Recusar). `recusar_espera` recusa só a nova; `aceitar_espera` encerra a atual, espera ela acabar (até 6 s no WhatsApp) e atende a nova sem passar por "tocando". Se a atual acaba antes da escolha, a segunda vira chamada comum (`_promover_espera`). Com ela tocando, os atalhos globais atender/recusar valem para a nova. No Telegram o comportamento da biblioteca para uma segunda chamada recebida (se ela chega como `entrada` com outra ativa e se o `leave_call` da recusada vira "ocupado" para quem ligou) **nao foi visto ao vivo**. Testes com ponte e motor de mentira; sem teste ao vivo, sem commit.
+
+- **Feedback: relato de problema só com logs (17/11/2026):** depois de relatos de defeito sem log que custaram investigação sem ponto de partida, o responsável decidiu que, na janela de Feedback, "Relatar um problema" exige os logs. Com esse tipo escolhido, "Enviar sem os logs" fica desligado (o Tab passa direto), o leitor de tela fala o motivo ao trocar de tipo e o texto "Sobre os logs" ganha a frase. `relatos.enviar` também recusa problema sem logs e sem arquivos de log, mesmo com descrição, então a regra não depende só da janela. Sugestão e dúvida seguem como antes (sem logs vale, com descrição). Só no aplicativo: o Worker que recebe os relatos não recusa e versões antigas continuam podendo mandar sem logs. Fora das novidades e do CHANGELOG, só doc técnica. Testes em `test_relatos.py`; sem teste ao vivo, sem commit.
+
+### Silêncio e fixação que sumiam ao apagar a conversa no celular (17/11/2026)
+
+Relato de um usuário (com logs, versão 2026.11.16.0): ao limpar ou apagar conversas no celular, os grupos silenciados voltavam sem silêncio no TeleZapp, embora o celular continuasse silenciado. Nos logs só aparecem avisos de apagar conversa (em rajadas), nenhum de limpar.
+
+- Causa: ao apagar, a conversa sai do provedor e do banco; a próxima mensagem a recria sem silêncio e sem fixação. A conferência de 60 s (`_conferir_arquivadas`) só aplica o que mudou em relação ao último valor visto (`_ajustes_vistos`, `_arquivada_vista`), e esses valores não eram esquecidos ao apagar. Como o celular seguia igual ao visto, nada era devolvido.
+- Correção: `_ao_apagar_conversa` esquece os valores vistos da conversa, e `_conversa()` (que recria a conversa na mensagem nova) lê na hora o silêncio, a fixação e o arquivamento do celular (`_ler_ajustes`, o mesmo código da conferência de 60 s). Assim a conversa já nasce certa, sem esperar a conferência.
+- Teste: `test_conversa_apagada_e_recriada_volta_com_o_silencio_do_celular`. Suíte inteira passou. Sem teste ao vivo, sem commit.
+- Não confirmado: se o armazém do whatsmeow mantém o silêncio depois do apagar (os logs não mostram o valor). Se não mantiver, a correção não basta e será preciso guardar o ajuste ao apagar.
+
+### Banco danificado e dados em disco externo: conferência e avisos (17/11/2026)
+
+Relato de um usuário que roda o TeleZapp portátil em disco externo (`E:\TeleZapp`), versão 2026.11.16.0: depois de ouvir áudios, o Enter não voltava à conversa. Nos logs, toda leitura da tabela `midias` falhava com `database disk image is malformed` (23 vezes, a partir de 3 min depois de restaurar um backup); a abertura de conversa consultava a mídia e caía no erro. Causa da corrupção não provada (backup já ruim, troca de caminhos das mídias após restaurar, ou o disco); o mesmo usuário já tinha usado o programa em disco externo, passando os dados por vários discos. Ele descartou o backup e recomeçou, sem responder às perguntas.
+
+- `midias.GerenteMidias.caminho` trata `sqlite3.DatabaseError` de dano (malformed, not a database, corrupt): a conversa abre sem saber das mídias baixadas, e a janela avisa uma vez por sessão. Outros erros do banco continuam subindo.
+- Conferência ao abrir (`nucleo/saude_dados.py`, em segundo plano): `PRAGMA quick_check(5)` numa conexão própria (no modo WAL não trava quem usa o banco), um banco por conta ou o banco único (`Bancos.arquivos()`). Dano gera um aviso com o que fazer (não mexer na pasta, verificar o disco, restaurar backup, mandar Feedback com logs). Travado ou ausente é "inconclusivo" e só vai ao log. O tempo e o resultado entram no log.
+- Aviso de disco: se a pasta de dados está em disco removível, de rede ou em disco ligado por USB (barramento consultado por `IOCTL_STORAGE_QUERY_PROPERTY`, sem precisar de administrador), mostra os cuidados ao abrir (ejetar com o programa fechado, sem suspensão com ele aberto, backup e restaurar em vez de copiar a pasta). Opção `avisar_disco_externo` (Sistema, ligada).
+- Guia: parágrafo na seção de cópia portátil.
+- Limites: o programa não repara o banco; a recuperação continua manual. Detecção USB só testada sem disco externo (nesta máquina só há disco interno): o ramo USB não foi visto em disco real. Sem teste ao vivo, sem commit.
+
+## 18/11/2026 — Chamadas por link do WhatsApp (experimental)
+
+Pedido dele: entrar em chamadas a partir de links `call.whatsapp.com/voice/CODIGO` (e criar o link).
+
+- O meowcaller já tinha `PreviewCallLink`, `JoinCallLink` e `CreateCallLink`; faltava expor na DLL. `calls_grupo.go` ganhou `CallLinkPreview`, `CallLinkJoin` e `CallLinkCreate` (JSON como as outras; fonte em `fontes\chamadas-0.10`, cópia em `docs/neonize/chamadas-calls_grupo.go`). DLL recompilada em `saida\0.10-chamadas`; instalar com `Backup\instalar-dll-com-link-de-chamada.cmd` (TeleZapp fechado).
+- `links_externos.interpretar` reconhece o endereço (`acao: "chamada"`, `codigo`, `video`). Abrir o link de uma mensagem passa por `_abrir_link_por_dentro`: com a caixa desmarcada ou sem DLL nova, o link segue para o navegador como antes.
+- Fluxo: consulta o link (fora da janela), pergunta se entra (avisa se é de vídeo e se o anfitrião precisa aprovar), entra só com voz. A "conversa" da chamada é o id fixo `link:chamada` (só há uma chamada por vez); a chamada é de grupo na janela (lista de quem está nela).
+- Sala de espera: novo estado `ESPERANDO` (fase 6 do meowcaller); o som só abre quando chega a fase Connecting/Active. Recusa vira "O anfitrião não deixou você entrar na chamada."
+- O código do link não vai ao log (quem o tem entra na chamada).
+- Menu Chamadas: "Entrar em chamada por link..." e "Criar link de chamada" (copia o link). Opção `chamada_por_link_whatsapp` em Recursos experimentais.
+- Limites: vídeo não (link de vídeo entra só com voz); sala de espera, aprovação e a entrada real nunca vistas ao vivo; o meowcaller pode não ter o mesmo comportamento do WhatsApp oficial. Sem teste ao vivo, sem commit.
+
+### Vídeo nas chamadas por link (18/11/2026, mesma data)
+
+Ele perguntou por que era só voz: não era limite do WhatsApp (o link tem versão `/video/` e o meowcaller tem vídeo em grupo), era escolha minha herdada das chamadas em grupo, que são só de voz. Pediu para implementar tudo, já que é experimental e o feedback dos usuários entra no teste.
+
+- DLL: `CallReadParticipantVideo` + fila `videoPart` por chamada (o sink comum do meowcaller mistura todos os participantes e não serve a um decodificador só). Fonte em `fontes\chamadas-0.10` e cópias em `docs/neonize/chamadas-*.go`; a DLL é a mesma do `instalar-dll-com-link-de-chamada.cmd`.
+- Python: um decodificador por participante e `midia.video.Mosaico` (grade de 320x180 por participante; com um só, o quadro como veio; sai da grade quem fica 4 s sem quadro; no máximo ~12 imagens por segundo). A janela de vídeo recebe uma imagem só, como na chamada individual.
+- Enviar: câmera e tela entram na chamada por link (`Chamada.por_link`); chamada em grupo comum segue só de voz. A câmera sempre começa desligada (privacidade). Link de voz + ligar a câmera pede a passagem para vídeo (`StartVideo`).
+- Menu: "Criar link de chamada de voz" e "de vídeo".
+- Limites: o meowcaller diz que o envio de vídeo não foi validado e que o grupo é experimental; nada visto ao vivo (nem receber, nem enviar, nem a grade). Quem usa leitor de tela não ouve o vídeo: o aviso de "mais um participante com vídeo" não existe ainda.
+
+### Experiência completa da chamada por link (18/11/2026, mesma data)
+
+Ele pediu a experiência completa: além do vídeo, tudo o que o link tem.
+
+- DLL (`calls_grupo.go`, `ligarControlesDeGrupo`): eventos `waiting` (sala de espera: admin, aprovação ligada, até 20 pessoas), `reaction`, `hand` e `screen`; funções `CallWaitingAdmit`, `CallWaitingDeny`, `CallApprovalRequired`, `CallReact` e `CallHand`.
+- Sala de espera: o anfitrião (quem entrou pelo link com `admin`) ouve "Fulano quer entrar na chamada" e abre Chamadas, Sala de espera (lista com caixas; Sim deixa entrar, Não recusa). O evento da sala chega durante a entrada, antes de a chamada ter id aqui: fica guardado (`_eventos_cedo`) e é repetido depois.
+- Menu Chamadas: Sala de espera, Exigir aprovação (liga/desliga), Reagir (8 emojis) e Levantar/baixar a mão. Só valem dentro de uma chamada por link (`link:chamada`).
+- Avisos falados: reação, mão levantada, tela compartilhada e "Mais um participante ligou o vídeo" (o vídeo chega por participante sem nome certo). Só em chamada por link.
+- Para ser anfitrião: criar o link e entrar nele pelo próprio menu (a chamada só existe quando alguém entra). Se o servidor não der `admin` a quem criou o link, a sala não aparece; é o ponto mais incerto.
+- Não feito: lista de participantes com mãos levantadas, reações recebidas no histórico, vídeo de um participante específico (só a grade).
+- Sem teste ao vivo; 1982 testes automáticos passam.
+
+### Fechando o que ficou de fora (18/11/2026, mesma data)
+
+Ele estranhou eu ter deixado itens para depois sem motivo técnico; não havia. Feitos em seguida, sem mudar a DLL: lista de quem está com a mão levantada (`lig.maos`, fala pelo menu), histórico da chamada por link (reações, mãos, telas e vídeos, com a hora, até 200 linhas, em lista no menu) e ver o vídeo de uma pessoa só (`lig.foco_video`; "Todos, em grade" volta ao mosaico; quem não tem nome aparece como "Participante N"). 1984 testes passam.
+
+## 18/11/2026 - Enquetes novas do WhatsApp (V4 a V6, quiz, anônima, prazo)
+
+- Causa: no grupo de testes chegaram duas enquetes `pollCreationMessageV6` e o
+  TeleZapp só conhecia o básico, V2 e V3 (apareciam como "tipo do WhatsApp").
+- Agora: V4 (dentro de envelope), V5 e V6 são lidas; quiz (resposta certa só
+  aparece depois de votar ou de a enquete acabar), anônima (não mostra quem
+  votou), prazo (`endTime` encerra), opção acrescentada por participante
+  (`pollAddOptionMessage`), opções com imagem (só avisa) e o resumo final
+  (`pollResultSnapshotMessage`).
+- Limite: votar em V5/V6 e em quiz só será confirmado ao vivo; as imagens das
+  opções ainda não são mostradas. Sem mudança de DLL.
+
+### Criar enquetes avançadas (experimental)
+
+- Caixa `enquetes_avancadas_whatsapp` (Recursos experimentais). Com ela, a
+  janela Nova enquete do WhatsApp ganha: quiz (com a resposta certa), ocultar
+  quem votou, permitir opções novas e prazo (1 h a 7 dias).
+- A DLL monta a enquete básica; o Python preenche `pollType`, `correctAnswer`,
+  `hideParticipantName`, `allowAddOption`, `endTime` e move tudo para
+  `pollCreationMessageV6`, o campo que o celular usa (visto no grupo de testes).
+  `endTime` vai em segundos (hipótese; a leitura aceita também milissegundos).
+- Sem teste ao vivo: não se sabe se o WhatsApp honra os campos nem se votar em
+  V6 funciona. Opções com imagem: não implementado (o formato das imagens por
+  opção, mensagens associadas, não está documentado; sem como verificar).
+
+## 19/11/2026 - Fala da velocidade do áudio some no JAWS (atalho de menu)
+
+- Sintoma: no JAWS 2027, ao mudar a velocidade do áudio pelo atalho de menu
+  (`vel_mais`/`vel_menos`), o JAWS dizia só "selecionado" e não a velocidade.
+  A fala direta funcionava (teste fora do app: `FreedomSci.JawsApi.SayString`
+  devolve `True` e o JAWS fala).
+- Causa: o atalho de menu faz o foco passar por uma janela de menu e voltar. O
+  JAWS do usuário tem um script global que descarta a fila de fala
+  (`StopSpeech()`) a cada mudança de foco; ele cortava o "Velocidade X" que
+  `_aplicar_velocidade` tinha acabado de mandar.
+- Correção (`telezapp/interface/janela.py`, `_aplicar_velocidade`): a fala sai
+  150 ms depois, com `wx.CallLater`, já depois do foco voltar. As teclas `+` e
+  `-` do player (`visualizadores.py`, `mudar_velocidade`) ficam como estavam: são
+  tratadas dentro da janela, sem passar por menu.
+- Vale para qualquer fala direta disparada por atalho de menu: com leitor que
+  corta a fala ao mudar o foco, falar logo no tratador pode ser cortado; adiar
+  um instante resolve. Testado pelo Fábio no JAWS 2027: ficou bom.
+- O script do JAWS não faz parte do TeleZapp (fica em
+  `%appdata%\Freedom Scientific\JAWS\2027\Settings\ptb\Default.jss`, só nesta
+  máquina); aqui fica só o efeito sobre o app.
+
+## 19/11/2026 - Informações de uso opcionais
+
+- Pedido: amostra maior para analisar desempenho de recursos. Ele notou que
+  deixar a caixa desmarcada em Configurações faz quase ninguém marcar; por isso
+  há uma pergunta única depois de abrir (com contas), com "Ver o que seria
+  enviado". Sem resposta (Esc, fechar) vale Não, e a pergunta não volta.
+- Só números e nomes de recursos; nunca conteúdo, nomes, telefones, ids de
+  conversa, textos de erro nem logs. Identificador sorteado, sem ligação com
+  contas. No máximo um resumo por dia. O Worker reconstrói os campos por lista.
+- Sem teste ao vivo; o Worker precisa de `npx wrangler deploy` antes de valer.
+
+## 19/11/2026 - JAWS repetia a janela ao descer pelas mensagens (resolvido)
+
+- Sintoma: no JAWS, descendo com as setas pela lista de mensagens (nunca na de
+  conversas), às vezes falava de novo o nome da janela e a posição do item,
+  "não selecionado".
+- Causa provável: `_atualizar_botoes` rodava a cada seta com `painel.Layout()`,
+  porque a chave incluía o id da mensagem; mostrar/esconder os botões depois
+  da lista redimensiona a lista em foco.
+- Volta do sintoma (19/11): da mensagem de voz (com botões de mídia) para a
+  seguinte (sem botões) o JAWS repetia de novo. Causa: a altura das 4 linhas
+  de botões mudava e a lista em foco era redimensionada. Correção: uma linha
+  só (`linha_botoes`, mesma ordem de Tab) com um espaçador de altura de um
+  botão; medido com o wx real, a lista fica do mesmo tamanho com 0, 2, 3 ou 6
+  botões (SetMinSize na linha e no item não seguravam). Falta confirmar no JAWS.
+- Ainda voltava depois de ouvir uma voz (19/11, 2ª tentativa): o espaçador não
+  bastou. Causa real: ao ouvir, a linha ganha "ouvida" mas o texto fica
+  adiado; ao descer com a seta, `_ao_selecionar` aplicava o texto com
+  `SetString` na voz que acabou de sair de foco, e no ListBox do Windows isso
+  tira e põe o item de volta (o JAWS fala a janela e a posição). Agora, com a
+  lista em foco, o texto adiado não é aplicado; entra quando o foco sai da
+  lista (`_ao_sair_da_lista`) ou na próxima atualização normal. Custo: o
+  "ouvida" só aparece na linha depois disso. Falta confirmar no JAWS.
+- Correção: os dados dos botões seguem a mensagem, mas os botões na tela e o
+  Layout só mudam quando o conjunto visível muda (chave sem o id). Teste em
+  `test_janela.py`. Confirmado pelo Fábio no JAWS: resolveu.
+
+- Ajuste (19/11, depois de ele ver a janela): 20 s era tarde, a pessoa já
+  estaria nas conversas; a pergunta vem logo ao abrir (só com contas). "Não
+  compartilhar" encerra o assunto; Esc ou fechar é "decidir depois" e a
+  pergunta volta numa versão nova, no mínimo 7 dias depois (escolha minha: as
+  versões saem quase todo dia). Quem ligou a caixa ou respondeu Sim não é mais
+  perguntado. O envio segue 20 s depois, sem tela.
+
+- Ampliação (19/11, pedido dele: "coletar o máximo de dados técnicos já logo
+  de cara"): entram quedas de conexão por serviço e causa (WhatsApp),
+  contagem de avisos/erros do registro por módulo (handler que lê só o nome
+  do logger e o nível, nunca a mensagem), conferência do banco ao abrir
+  (estado, tempo, faixa de tamanho), tipo do disco, "vez anterior terminou
+  sem fechar" e versões do Python/wx/neonize/Telethon. Continua sem
+  conteúdo. Corpo máximo do Worker 8000 -> 16000 bytes. Sem teste ao vivo; o
+  Worker precisa de `npx wrangler deploy`.
+- Chamadas (19/11, pedido dele: dados segmentados, por amostragem, sem identificar
+  ninguém): a DLL já escreve no registro a plataforma e a versão do WhatsApp de
+  quem liga (`stanza`), `device_class`, codec, relays com RTT, tentativa e
+  tempos; o Python lê essas linhas (sem recompilar), junta por id da chamada
+  na memória e, no fim, vira um registro de categorias/faixas. Limites: na
+  saída a plataforma do outro vem vazia; os valores dos codecs da oferta não
+  são registrados (só os nomes dos atributos; precisaria mexer no Go); não há
+  versão do Android/iOS nem plataforma por participante de grupo. O módulo
+  `whatsmeow.Client.Chamadas` chega ao Python sempre como WARNING (3293 linhas
+  num log real), então fica fora do contador de avisos. Amostra: até 10 por
+  resumo, falhas na frente (por isso a tela do admin diz que não é taxa de
+  falha). Telegram fica para depois. Sem teste ao vivo.
+- Falha achada na mesma conversa: as medidas só viviam na memória e o envio
+  era uma vez, 20 s depois de abrir; quedas, ações lentas e erros do uso nunca
+  chegariam. Agora são gravadas em `uso-pendente.json` (só com a caixa
+  marcada) e enviadas na abertura seguinte. A tela "Ver o que seria enviado"
+  avisa que logo depois de abrir várias medidas aparecem vazias.
+
+## 19/11/2026 - Provedor de IA personalizado (sugestão de um usuário)
+
+- Pedido (Feedback): poder cadastrar provedores com URL compatível com a API da
+  OpenAI, para aumentar a compatibilidade (DeepSeek, Together, Fireworks,
+  Ollama, LM Studio...).
+- Um provedor só, `personalizado`, com endereço, chave e modelo digitados. Usa
+  o dialeto de chat que Groq/OpenRouter/Mistral já usam (`_CHAT`), então o
+  pedido e a resposta são os mesmos. Faz texto e imagem (vídeo por quadros);
+  não faz voz (precisaria do modelo de transcrição) nem PDF.
+- Segurança: só https; http apenas para localhost/127.0.0.1/::1 (Ollama e LM
+  Studio), para a chave nunca ir em texto aberto pela rede; sem
+  usuário/senha/parâmetros no endereço. Servidor sem chave: o cofre guarda
+  `sem-chave`, que só marca o provedor como ligado.
+- Modelo obrigatório (não há "automático" sem saber o servidor); sem endereço
+  ou sem modelo o erro diz o que falta e o TeleZapp passa ao próximo provedor
+  da ordem (códigos `provedor` e `pedido`).
+- Limite conhecido: vários provedores personalizados ao mesmo tempo não cabem
+  (é um só). Se virar necessidade, o catálogo passa a ser dinâmico.
+- Testado com um servidor local de verdade (`test_ia_personalizado.py`) e a
+  janela montada com o wx real; falta teste ao vivo com um serviço de verdade.
+
+## 19/11/2026 - Estatísticas a partir dos logs dos relatos
+
+- Ideia dele: cada log completo que chega pelo Feedback é mais uma amostra do
+  comportamento do programa. Ele decidiu NÃO mudar o texto da janela de
+  Feedback (o comportamento com os dados dos usuários não mudou).
+- `ferramentas/analisar_logs.py`: roda só neste computador, offline, lê as
+  subpastas de `C:\logs\relatos` (reconhece log pelo conteúdo), tira as linhas
+  repetidas entre relatos e usa o mesmo leitor de chamadas do resumo de uso.
+  Gera `C:\logs\estatisticas-dos-relatos.md`: chamadas (plataforma/versão do
+  WhatsApp de quem liga, classe, codec, relay, tempos, resultado), quedas por
+  causa, ações lentas, avisos/erros por módulo, versões. Não guarda registro
+  por relato nem ids/nomes; só totais (assim "apagado em 90 dias" continua
+  valendo para o conteúdo dos relatos).
+- Amostra de suporte: só quem tem problema manda log. Serve para comparar
+  grupos e achar padrões, nunca como taxa de falha.
+- Correção de medição achada ao rodar nos relatos: o tempo "até o som chegar"
+  contava desde o toque, então em chamada recebida incluía o tempo de atender.
+  Agora `t_toque_s` (até atender; na chamada recebida é a fase 3, em que
+  nós atendemos; na de saída, o "a outra pessoa atendeu") e
+  `t_som_apos_atender_s`. Nos relatos: mediana 0,3 s (iPhone) e 0,4 s
+  (Android) depois de atender; o pior Android (10,9 s) é a troca de relay.
+
+## Pastas do Telegram como terceira caixa (20/11/2026)
+- Aprovada ao vivo pelo responsável. A caixa Pasta vem depois de Tipo de
+  conversa e só aparece quando o filtro de contas aponta para uma conta só
+  (conta escolhida ou serviço com uma única conta) e ela tem pastas; some com
+  os filtros personalizados. Escolha guardada por conta (`filtro_pasta`).
+- Listas do WhatsApp (mesma caixa, rótulo "Lista") continuam pendentes: falta
+  expor na DLL os eventos de etiqueta e confirmar o formato com listas reais.
+
+## Listas do WhatsApp na terceira caixa (20/11/2026)
+- Confirmadas ao vivo: as listas e as conversas de cada uma batem com o
+  celular. Vêm do evento de mutação do estado (`label_edit`/`label_jid`,
+  coleção `regular`), sem mudar a DLL. Opção experimental
+  `listas_do_whatsapp` (desligada por padrão): o download completo pode
+  repetir avisos antigos. A conversa vale pelo telefone e pelo endereço
+  `@lid` (a lista pode usar o outro). `regular_low` não é baixada (não fecha
+  o hash neste celular). Só listas criadas pela pessoa (tipo 5).
+
+## Pôr e tirar conversa de pasta ou lista (20/11/2026)
+- Botão Pastas... (Telegram) / Listas... (WhatsApp) nos Detalhes da
+  conversa. WhatsApp CONFIRMADO ao vivo: o aviso `label_jid` (coleção
+  `regular`, versão 3) refletiu na hora no celular, ao contrário do ajuste
+  "manter arquivadas", que o iPhone ignorou. Telegram: edita a pasta
+  (`UpdateDialogFilterRequest`); pasta por regra tira por exclusão,
+  compartilhada não é editável. A opção `listas_do_whatsapp` segue
+  experimental e desligada por padrão.
+- Botão Pastas... do Telegram também APROVADO ao vivo (20/11/2026).
+- Listas do WhatsApp deixam de ser experimentais (20/11/2026, a pedido do
+  responsável após ver funcionando): opção `listas_do_whatsapp` em Interface,
+  ligada por padrão. Desmarcada, caixa e botão somem e nada é baixado.
+
+## Aviso de pedidos de entrada em janela (21/11/2026)
+- O aviso deixou de ser só fala: abre a janela "Pedidos de entrada
+  esperando" (Sim abre a janela de aprovar e recusar de cada grupo; Não
+  deixa para depois). Aparece ao vivo e o foco não cai nos botões de aprovar
+  ou recusar. Escolha do responsável, mesmo sendo modal.
+- O aviso chega até 15 minutos depois do pedido (consulta periódica): a
+  whatsmeow não tem evento de pedido novo. Mantido assim por ora, a avaliar
+  nos próximos pedidos. Alternativas: evento novo na DLL, ou intervalos de
+  1 e 2 minutos consultando só grupos com aprovação.
+
+## Convite de canal do Telegram dava AttributeError (22/11/2026)
+- `tg://join?invite=...` de canal que o Telegram deixa espiar sem entrar
+  (`ChatInvitePeek`, sem `title`) fazia a prévia falhar com "Não consegui
+  consultar o convite (AttributeError)". A leitura da resposta ficou
+  tolerante e o log passa a trazer o texto do erro (sem o código do convite).
+  CONFIRMADO ao vivo pelo responsável, rodando do código; falta publicar.
+
+## Página do projeto também no Worker (22/11/2026)
+- A pasta `site/` sai também pelo Worker `telezapp` (`[assets]` em
+  `relatos/wrangler.toml`): a raiz abre a página; `/relato`, `/uso` e `/admin`
+  seguem no `worker.js`. O GitHub Pages continua no ar. Publicado e
+  CONFIRMADO ao vivo pelo responsável.
+
+## Código de pareamento sem conexão (23/11/2026)
+- O WhatsApp só manda QR Code por uns 2 min e 40 s (60 s o primeiro, 20 s
+  cada um dos cinco seguintes) e depois fecha o websocket. Quem pedia o
+  código depois disso (leitor de tela, computador lento, como num Windows ARM
+  emulado) recebia 15 vezes `PairPhoneError('websocket not connected')` e a
+  janela só dizia "PairPhoneError".
+- Agora, com a conexão fechada, a janela refaz o pareamento
+  (`reiniciar_pareamento`) e pede o código sozinha ao chegar o primeiro QR
+  novo (até 2 reconexões); o aviso de erro traz o texto do erro. O número com
+  `00` na frente já era normalizado na janela. Sem teste ao vivo; sem commit.
+- QR Code que vence (23/11/2026): o provedor marca um prazo depois de cada QR
+  (60 s o primeiro, 20 s os seguintes, mais 8 s de margem). Se o próximo não
+  vem, o WhatsApp já fechou a conexão: a janela refaz o pareamento e traz um
+  QR novo sozinha (até 5 vezes, sem contar como recusa). Com um código já
+  gerado não mexe; na tela do número refaz em silêncio. O prazo cai ao
+  conectar. Sem teste ao vivo; sem commit.
+
+## Pareamento do WhatsApp no ARM: confirmado (23/11/2026)
+- Um usuário com Windows ARM no Parallels (Mac) conectou a conta do WhatsApp
+  com a 2026.11.23.0, depois de meses sem conseguir. A causa era o tempo da
+  janela de pareamento (o WhatsApp fecha a conexão uns 2 min e 40 s depois do
+  primeiro QR) e não o ARM nem a DLL, que já carregava com o desvio de
+  arquitetura da 28.0. CONFIRMADO ao vivo pelo usuário.
+
+## Versão 2026.11.23.1 (23/11/2026): chamada presa, avisos em chamada, áudios maiores
+- Chamada recebida que não acabava (relato com logs, 23/11): o aviso de fim não chegou e a oferta prendeu a linha por quase 2 h, com 10 chamadas recusadas como "outra aberta". Decidido tratar o sintoma em três camadas (vigia de 90 s na janela, descarte no provedor do WhatsApp e do Telegram); a causa do aviso perdido não foi provada. Sem teste ao vivo.
+- Calar avisos em chamada: só os sons do TeleZapp (os de outros mensageiros ficam fora do alcance dele). Desligada por padrão, porque quem usa leitor de tela pode querer ouvir o aviso.
+- Limite de áudio da IA por provedor: 14 MB só no Gemini; bots e Meta AI 20 MB; OpenAI, Groq e Mistral 24 MB (os valores da OpenAI e da Groq vêm do que se sabe dos provedores; não conferidos ao vivo).
+- Som de limite de lista no pacote Padrão: o arquivo estéreo da casa no lugar do bip mono (pedido dele, ao comparar com o SchefferMail).
+- Conversa por telefone no WhatsApp: título com número de 15 dígitos (provável LID tratado como telefone) corrigido em `confirmar_telefone`; ele já tinha visto o mesmo na sexta ou no sábado (20 ou 21/11) e não enviou a mensagem. Sem reprodução.
+- Telegram por telefone: `tg://resolve?phone=` abre só quem está nos contatos; não se importa contato para achar a pessoa.
+
+## Versão 2026.11.28.2 (28/11/2026): PRs do Tadeu e rótulo de encaminhada
+- Rótulo "Encaminhada" ao encaminhar (opção `rotulo_encaminhada`, ligada de fábrica): CONFIRMADO ao vivo pelo usuário em 28/11.
+- PR #107 (volume): CONFIRMADO ao vivo em 28/11 ("vídeos agora mantêm o volume definido no vídeo anterior"). #108 (toque), #109 (caixa Categoria dos atalhos) e #111 (Esc para o áudio) mesclados na main com ajustes e testes; sem teste ao vivo ainda.
+- PR #109 (caixa Categoria nos Atalhos): CONFIRMADO ao vivo pelo usuário em 28/11.
+- Esc para o áudio (PR #111): ele não gostou do Esc em qualquer parte da janela; a opção `esc_para_audio` virou 3 escolhas (lista, janela, nunca), padrão "só na lista". Sem teste ao vivo.
+- `falar_fim_da_busca_sozinha` movida para Interface, Conteúdo falado (pedido dele).
+- PR #108 (toque de chamada até o fim): ele não vai testar; vale o teste do Tadeu, o autor do PR.
+- Esc para o áudio com 3 escolhas (lista, janela, nunca): CONFIRMADO ao vivo pelo usuário em 28/11. Comentários postados nos PRs #107, #108, #109 e #111 do Tadeu com as ações tomadas; seguem abertos até a publicação.
+- Navegador interno, levar senhas e campos com a frase: ele configurou a frase, mas não testa em outro computador agora; muitos usuários da portátil levam o app entre computadores e o retorno virá deles. Sem teste ao vivo em outro computador.

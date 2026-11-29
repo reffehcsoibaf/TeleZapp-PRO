@@ -15,7 +15,8 @@ import threading
 import time
 from dataclasses import astuple, fields
 
-from telezapp.nucleo.modelos import (AGUARDANDO, ORDEM_ESTADOS, TEXTO,
+from telezapp.nucleo.modelos import (AGUARDANDO, AVISO_MEMBROS,
+                                     ORDEM_ESTADOS, TEXTO,
                                      Conversa, Mensagem, atualizar_extras,
                                      extras_de)
 
@@ -151,6 +152,13 @@ CREATE TABLE IF NOT EXISTS contatos (
     telefone TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (conta_id, id)
 );
+-- Contatos que a pessoa removeu da agenda do TeleZapp PRO: "Obter os contatos ao
+-- abrir" nao os traz de volta (relato de 27/11).
+CREATE TABLE IF NOT EXISTS contatos_removidos (
+    conta_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    PRIMARY KEY (conta_id, id)
+);
 -- Mensagens agendadas que o TeleZapp PRO mesmo envia na hora (WhatsApp, que nao
 -- guarda mensagem agendada). `atrasada`: passou da hora sem o TeleZapp PRO
 -- poder enviar; a pessoa decide o que fazer.
@@ -192,7 +200,7 @@ MAX_DEPURACAO = 500
 # percorrem todas.
 TABELAS = ("conversas", "mensagens", "recibos", "status", "fichas",
            "posicoes", "midias", "limpas", "apagadas", "apagar_pendente",
-           "contatos", "agendadas", "depuracao")
+           "contatos", "contatos_removidos", "agendadas", "depuracao")
 
 _CAMPOS_CONV = [f.name for f in fields(Conversa)]
 _CAMPOS_MSG = [f.name for f in fields(Mensagem)]
@@ -421,6 +429,9 @@ class Banco:
             self._con.execute(
                 "INSERT OR REPLACE INTO contatos VALUES (?,?,?,?)",
                 (conta_id, id_, nome, telefone))
+            self._con.execute(
+                "DELETE FROM contatos_removidos WHERE conta_id=? AND id=?",
+                (conta_id, id_))
             self._agenda = None
 
     def remover_contato(self, conta_id, id_):
@@ -428,7 +439,17 @@ class Banco:
             self._con.execute(
                 "DELETE FROM contatos WHERE conta_id=? AND id=?",
                 (conta_id, id_))
+            self._con.execute(
+                "INSERT OR IGNORE INTO contatos_removidos VALUES (?,?)",
+                (conta_id, id_))
             self._agenda = None
+
+    def contatos_removidos(self, conta_id):
+        """{id} dos contatos que a pessoa removeu da agenda."""
+        with self._trava:
+            return {l[0] for l in self._con.execute(
+                "SELECT id FROM contatos_removidos WHERE conta_id=?",
+                (conta_id,))}
 
     def nome_de_contato(self, conta_id, *ids):
         """Nome que a pessoa deu ao contato, pelo primeiro id conhecido;
@@ -509,6 +530,20 @@ class Banco:
                 (conta_id, conversa_id, AGUARDANDO)).fetchone()
         return _msg(linha) if linha else None
 
+    def mensagem_anterior_a(self, conta_id, conversa_id, data):
+        """A mensagem real mais recente guardada com data anterior a `data`
+        (nem "aguardando", nem aviso de membros, nem a ainda nao enviada),
+        ou None."""
+        with self._trava:
+            linha = self._con.execute(
+                "SELECT %s FROM mensagens WHERE conta_id=? AND conversa_id=? "
+                "AND tipo NOT IN (?, ?) AND data<? AND id NOT LIKE 'local-%%' "
+                "ORDER BY data DESC, CAST(id AS INTEGER) DESC LIMIT 1"
+                % ", ".join(_CAMPOS_MSG),
+                (conta_id, conversa_id, AGUARDANDO, AVISO_MEMBROS,
+                 data)).fetchone()
+        return _msg(linha) if linha else None
+
     def mensagens_expiradas(self, agora=None):
         """Chaves (conta, conversa, id) das mensagens temporarias cujo prazo
         ja passou."""
@@ -535,6 +570,17 @@ class Banco:
                 "SELECT MIN(data) FROM mensagens WHERE conta_id=? AND conversa_id=? AND data>0",
                 (conta_id, conversa_id)).fetchone()
         return linha[0] if linha and linha[0] else None
+    def avisos_de_membros(self, conta_id, conversa_id, desde):
+        """Os avisos de entrada e saida de membros do grupo desta data em
+        diante, do mais novo para o mais antigo."""
+        with self._trava:
+            linhas = self._con.execute(
+                "SELECT %s FROM mensagens WHERE conta_id=? AND conversa_id=? "
+                "AND tipo=? AND data>=? "
+                "ORDER BY data DESC, CAST(id AS INTEGER) DESC"
+                % ", ".join(_CAMPOS_MSG),
+                (conta_id, conversa_id, AVISO_MEMBROS, desde)).fetchall()
+        return [_msg(l) for l in linhas]
 
     def mensagens_que_citam(self, conta_id, conversa_id, meus=()):
         """As mensagens dos outros que me mencionam ou respondem a uma minha,

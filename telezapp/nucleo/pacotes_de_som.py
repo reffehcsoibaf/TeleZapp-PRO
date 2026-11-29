@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Fábio Scheffer Moraes
-"""Pacotes de sons: o Padrao (bips do sistema), o TeleZapp PRO (os arquivos que
+"""Pacotes de sons: o Padrao (o Diversos, de fabrica), os Bips do sistema, o TeleZapp PRO (os arquivos que
 vem com o programa) e os pacotes personalizados da pessoa, cada um numa pasta
 com um arquivo por evento (`nova.ogg`, `erro.mp3`...). Sem wx, para testar.
 
-O Padrao e os da casa (TeleZapp PRO, Cristal, Marimba, Retro e Suave) nao se editam. Em um personalizado, o som de cada evento e
+O Padrao e os da casa (TeleZapp PRO, Cristal, Marimba, Retro, Suave e Diversos) nao se editam. Em um personalizado, o som de cada evento e
 um arquivo importado para a pasta do pacote quando a pessoa aplica. Cada
 evento de cada pacote pode estar ativado ou desativado.
 """
@@ -16,13 +16,19 @@ import shutil
 from telezapp import config
 from telezapp.acessibilidade.fala import BIP, HERDA
 
+# PADRAO e o pacote dos bips do sistema (id antigo, guardado nas configuracoes
+# de quem o escolheu; aparece como "Bips do sistema"). O que o usuario ve como
+# "Padrao" e o pacote DE_FABRICA: o primeiro da lista e o escolhido enquanto
+# a pessoa nao escolher outro.
 PADRAO, TELEZAPP = "padrao", "telezapp"
+DE_FABRICA = "diversos"
 PREFIXO = "p:"                       # id de um pacote personalizado
 # pacotes que vem com o programa: o TeleZapp fica em sons/ e os outros em
 # sons/pacotes/<id>/ (gerados por ferramentas/gerar_sons.py)
-NOMES_DA_CASA = {TELEZAPP: "TeleZapp PRO", "cristal": "Cristal",
-                 "marimba": "Marimba", "retro": "Retrô", "suave": "Suave"}
-NOMES_FIXOS = {PADRAO: "Padrão: bips do sistema", **NOMES_DA_CASA}
+NOMES_DA_CASA = {DE_FABRICA: "Padrão", TELEZAPP: "TeleZapp PRO",
+                 "cristal": "Cristal", "marimba": "Marimba", "retro": "Retrô",
+                 "suave": "Suave"}
+NOMES_FIXOS = {**NOMES_DA_CASA, PADRAO: "Bips do sistema"}
 PASTA_TELEZAPP = os.path.join(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__))), "sons")
 
@@ -300,7 +306,7 @@ def migrar_antigos(cfg):
                if k.startswith("som_") and k != "som"}
     if cfg.get("pacote_de_sons") not in NOMES_FIXOS and \
             not str(cfg.get("pacote_de_sons") or "").startswith(PREFIXO):
-        cfg.dados["pacote_de_sons"] = PADRAO      # valor de versao antiga
+        cfg.dados["pacote_de_sons"] = DE_FABRICA  # valor de versao antiga
     escolhas = {e: v for e, v in antigas.items()
                 if v and e in dict(eventos())}
     if not escolhas:
@@ -383,7 +389,7 @@ class EstadoDeSons:
     def __init__(self, cfg):
         self.cfg = cfg
         atual = cfg.get("pacote_de_sons")
-        self.ativo = atual if atual in dict(listar()) else PADRAO
+        self.ativo = atual if atual in dict(listar()) else DE_FABRICA
         guardado = cfg.get("sons_desativados") or {}
         self.desativados = {p: set(v) for p, v in guardado.items()
                             if isinstance(v, list)}
@@ -463,9 +469,9 @@ class EstadoDeSons:
 
     def redefinir(self):
         """Pacote da casa e todos os eventos ativados, em todos os pacotes."""
-        if self.ativo == PADRAO and not any(self.desativados.values()):
+        if self.ativo == DE_FABRICA and not any(self.desativados.values()):
             return
-        self.ativo = PADRAO
+        self.ativo = DE_FABRICA
         self.desativados = {}
         self.mexeu = True
 
@@ -490,7 +496,7 @@ class EstadoDeSons:
         self.arquivos.pop(pacote_id, None)
         self.desativados.pop(pacote_id, None)
         if self.ativo == pacote_id:
-            self.ativo = PADRAO
+            self.ativo = DE_FABRICA
         self.mexeu = True
         return ""
 
@@ -515,7 +521,7 @@ class EstadoDeSons:
                         os.path.basename(origem), e.strerror or type(e).__name__))
         existentes = {i for i, _ in listar()}
         resultado = {
-            "ativo": self.ativo if self.ativo in existentes else PADRAO,
+            "ativo": self.ativo if self.ativo in existentes else DE_FABRICA,
             "desativados": {p: sorted(v) for p, v in self.desativados.items()
                             if v and p in existentes},
             "erros": erros}

@@ -503,6 +503,35 @@ def test_manter_apagadas_no_telegram_marca_em_vez_de_remover(
         p.parar()
 
 
+def test_manter_do_celular_no_telegram_mantem_a_minha_apagada_em_outro(
+        ambiente, monkeypatch):
+    import asyncio
+    monkeypatch.setitem(m.MANTER, "do_celular", True)
+    cliente = ClienteFalso()
+    p = ambiente.criar(cliente)
+    p.iniciar()
+    try:
+        esperar(ambiente.fila, ev.ConversasAtualizadas)
+        ambiente.banco.salvar_mensagens([
+            m.Mensagem("t1", "10", "61", texto="oi", data=time.time()),
+            m.Mensagem("t1", "10", "62", texto="meu", minha=True,
+                       data=time.time())])
+        apagadas = cliente.handlers[3]
+        asyncio.run_coroutine_threadsafe(
+            apagadas(types.SimpleNamespace(deleted_ids=[61, 62],
+                                           chat_id=None)),
+            p._loop).result(5)
+        # a de outra pessoa continua sendo removida (opcao "apagadas" desligada)
+        e = esperar(ambiente.fila, ev.MensagemApagadaNoCelular)
+        assert e.mensagem_id == "61"
+        # a minha, apagada em outro aparelho: mantida (opcao do_celular)
+        a = esperar(ambiente.fila, ev.MensagemAtualizada)
+        assert (a.mensagem.id, a.motivo) == ("62", "apagada")
+        assert m.extras_de(a.mensagem)["apagada_pelo_autor"]
+    finally:
+        p.parar()
+
+
 def test_mensagem_apagada_no_celular_e_apagada_daqui(ambiente):
     import asyncio
     cliente = ClienteFalso()
@@ -2659,3 +2688,214 @@ def test_privacidade_manter_arquivadas_do_telegram_le_e_grava(ambiente):
     assert asyncio.run(p._ler_privacidade())["keeparchived"] == "keep"
     asyncio.run(p._gravar_privacidade("keeparchived", "unarchive"))
     assert not cliente.gravadas[-1].keep_archived_unmuted
+
+
+def test_apagar_conversa_no_telegram_limpa_o_historico_sem_sair():
+    from telethon.tl.functions.messages import DeleteHistoryRequest
+    enviados = []
+
+    async def cliente(req):
+        enviados.append(req)
+    prov = tg.ProvedorTelegram.__new__(tg.ProvedorTelegram)
+    prov.cliente = cliente
+    prov._entidades = {"55": "entidade-55"}
+    prov._agendar = lambda coro: asyncio.run(coro)
+    assert tg.ProvedorTelegram.APAGA_NA_CONTA is True
+    assert prov.apagar_conversa("55") is True
+    pedido = enviados[-1]
+    assert isinstance(pedido, DeleteHistoryRequest)
+    assert pedido.peer == "entidade-55" and pedido.just_clear is False
+    assert pedido.revoke is False                 # nunca apaga pros outros
+
+
+def test_limpar_conversa_no_telegram_mantem_o_dialogo():
+    from telethon.tl.functions.messages import DeleteHistoryRequest
+    enviados = []
+
+    async def cliente(req):
+        enviados.append(req)
+    prov = tg.ProvedorTelegram.__new__(tg.ProvedorTelegram)
+    prov.cliente = cliente
+    prov._entidades = {"55": "entidade-55"}
+    prov._agendar = lambda coro: asyncio.run(coro)
+    assert prov.limpar_conversa("55") is True
+    pedido = enviados[-1]
+    assert isinstance(pedido, DeleteHistoryRequest) and pedido.just_clear
+
+
+def test_apagar_historico_sem_derrubar_com_erro_do_telegram():
+    async def cliente(req):
+        raise RuntimeError("sem permissão")
+    prov = tg.ProvedorTelegram.__new__(tg.ProvedorTelegram)
+    prov.cliente = cliente
+    prov._entidades = {"55": "entidade-55"}
+    asyncio.run(prov._apagar_historico("55", just_clear=False))  # nao estoura
+
+
+def test_apagar_conversa_no_telegram_para_todos_manda_revoke():
+    from telethon.tl.functions.messages import DeleteHistoryRequest
+    enviados = []
+
+    async def cliente(req):
+        enviados.append(req)
+    prov = tg.ProvedorTelegram.__new__(tg.ProvedorTelegram)
+    prov.cliente = cliente
+    prov._entidades = {"55": "entidade-55"}
+    prov._agendar = lambda coro: asyncio.run(coro)
+    assert tg.ProvedorTelegram.APAGA_PARA_TODOS is True
+    assert prov.apagar_conversa("55", para_todos=True) is True
+    assert enviados[-1].revoke is True
+
+
+def test_apagar_para_todos_sem_direitos_tenta_de_novo_so_na_conta():
+    from telethon.tl.functions.messages import DeleteHistoryRequest
+    enviados = []
+
+    async def cliente(req):
+        enviados.append(req)
+        if req.revoke:
+            raise RuntimeError("sem permissão de administrador")
+    prov = tg.ProvedorTelegram.__new__(tg.ProvedorTelegram)
+    prov.cliente = cliente
+    prov._entidades = {"55": "entidade-55"}
+    asyncio.run(prov._apagar_historico("55", just_clear=False,
+                                       para_todos=True))
+    assert [e.revoke for e in enviados] == [True, False]  # repescagem
+
+
+def test_pastas_do_telegram_viram_conversas_por_pasta():
+    from telethon.tl import types as tipos
+    pf = tipos.DialogFilter(
+        id=4, title=tipos.TextWithEntities(text="Trabalho", entities=[]),
+        pinned_peers=[], include_peers=[tipos.InputPeerUser(55, 1)],
+        exclude_peers=[], groups=True)
+    padrao = tipos.DialogFilterDefault()
+
+    async def cliente(req):
+        return types.SimpleNamespace(filters=[padrao, pf])
+    prov = tg.ProvedorTelegram.__new__(tg.ProvedorTelegram)
+    prov.cliente = cliente
+    dialogos = [
+        {"id": "55", "usuario": True, "contato": True, "bot": False,
+         "grupo": False, "canal": False, "silenciada": False,
+         "nao_lida": False, "arquivada": False},
+        {"id": "-100", "usuario": False, "contato": False, "bot": False,
+         "grupo": True, "canal": False, "silenciada": False,
+         "nao_lida": False, "arquivada": False},
+        {"id": "77", "usuario": True, "contato": True, "bot": False,
+         "grupo": False, "canal": False, "silenciada": False,
+         "nao_lida": False, "arquivada": False}]
+    asyncio.run(prov._atualizar_pastas(dialogos))
+    assert prov.pastas() == [("4", "Trabalho", {"55", "-100"})]
+
+
+def test_mudar_pasta_do_telegram_inclui_e_tira_a_conversa():
+    from telethon.tl import types as tipos
+    pf = tipos.DialogFilter(
+        id=4, title=tipos.TextWithEntities(text="Trabalho", entities=[]),
+        pinned_peers=[], include_peers=[], exclude_peers=[], groups=True)
+    enviados = []
+
+    async def cliente(req):
+        if type(req).__name__ == "GetDialogFiltersRequest":
+            return types.SimpleNamespace(filters=[pf])
+        enviados.append(req)
+    prov = tg.ProvedorTelegram.__new__(tg.ProvedorTelegram)
+    prov.cliente = cliente
+    prov._pastas = [("4", "Trabalho", set())]
+    peer = tipos.InputPeerUser(55, 1)
+    ok, _t = asyncio.run(prov._definir_pasta(peer, "55", "4", True))
+    assert ok and enviados[-1].filter.include_peers == [peer]
+    assert prov.pastas()[0][2] == {"55"}
+    ok, _t = asyncio.run(prov._definir_pasta(peer, "55", "4", False))
+    assert ok and enviados[-1].filter.include_peers == []
+    assert enviados[-1].filter.exclude_peers == [peer]   # pasta por regra
+    assert prov.pastas()[0][2] == set()
+
+
+def test_comentarios_do_post_abrem_conversa_no_grupo_de_discussao():
+    from telethon.tl import types as tipos
+    topo = types.SimpleNamespace(
+        id=900, peer_id=tipos.PeerChannel(777),
+        replies=types.SimpleNamespace(replies=3))
+    pedidos = []
+
+    class Cliente:
+        async def __call__(self, req):
+            pedidos.append(type(req).__name__)
+            return types.SimpleNamespace(messages=[topo])
+
+        async def get_input_entity(self, peer):
+            return tipos.InputPeerChannel(777, 5)
+    prov = tg.ProvedorTelegram.__new__(tg.ProvedorTelegram)
+    prov.cliente = Cliente()
+    prov.conta = types.SimpleNamespace(id="t1")
+    prov.servico = "telegram"
+    prov._conversas, prov._entidades = {}, {"-100": "canal"}
+    ok, texto, conv = asyncio.run(prov._comentarios_de("-100", 42, "Olá"))
+    assert ok and conv.id == "-100#c42" and conv.nome == "Comentários de Olá"
+    assert prov._topo_dos_comentarios == {"-100#c42": 900}
+    assert prov._entidades["-100#c42"].channel_id == 777
+    assert prov._resposta_em("-100#c42", "") == 900     # comentario novo
+    assert prov._resposta_em("-100#c42", "950") == 950  # resposta a outro
+
+
+def test_post_de_canal_com_comentarios_guarda_a_contagem():
+    msg = mensagem(7, "Post", replies=types.SimpleNamespace(
+        comments=True, replies=4))
+    x = tg.converter(msg, "t1", "-100")
+    extras = m.extras_de(x)
+    assert extras["comentavel"] and extras["comentarios"] == 4
+    assert "(4 comentários)" in m.formatar(x, 1)
+
+
+# ------------------------------------- prévia do convite (CheckChatInvite)
+def _previa_com(resposta):
+    async def cliente(req):
+        return resposta
+    prov = tg.ProvedorTelegram.__new__(tg.ProvedorTelegram)
+    prov.cliente = cliente
+    return asyncio.run(prov._previa({"modo": "convite", "codigo": "ABCDEFGHIJ"}))
+
+
+def test_previa_do_convite_de_canal_e_de_grupo():
+    from telethon.tl import types as tipos
+    r = _previa_com(tipos.ChatInvite(
+        title="Canal X", photo=tipos.PhotoEmpty(id=0), participants_count=42,
+        color=0, broadcast=True, about="sobre"))
+    assert r == {"nome": "Canal X", "membros": 42, "descricao": "sobre",
+                 "ja_participa": False, "tipo": "canal"}
+    r = _previa_com(tipos.ChatInvite(
+        title="Grupo Y", photo=tipos.PhotoEmpty(id=0), participants_count=None,
+        color=0, megagroup=True))
+    assert r["nome"] == "Grupo Y" and r["membros"] == 0 and not r["tipo"]
+
+
+def test_previa_do_convite_de_canal_que_se_espia_sem_entrar():
+    """ChatInvitePeek nao tem `title`: antes dava AttributeError e a janela
+    dizia 'Não consegui consultar o convite (AttributeError)'."""
+    from telethon.tl import types as tipos
+    chat = tipos.Channel(id=1, title="Canal Z", photo=tipos.ChatPhotoEmpty(),
+                         date=datetime.datetime.now(datetime.timezone.utc),
+                         broadcast=True, participants_count=7)
+    r = _previa_com(tipos.ChatInvitePeek(chat=chat, expires=0))
+    assert r["nome"] == "Canal Z" and r["membros"] == 7
+    assert r["tipo"] == "canal" and r["ja_participa"] is False
+
+
+def test_previa_do_convite_ja_participa():
+    from telethon.tl import types as tipos
+    chat = types.SimpleNamespace(title="Turma")
+    r = _previa_com(tipos.ChatInviteAlready(chat=chat))
+    assert r["ja_participa"] is True and r["nome"] == "Turma"
+
+
+def test_previa_com_erro_inesperado_registra_o_texto(caplog):
+    async def cliente(req):
+        raise AttributeError("'X' object has no attribute 'y'")
+    prov = tg.ProvedorTelegram.__new__(tg.ProvedorTelegram)
+    prov.cliente = cliente
+    r = asyncio.run(prov._previa({"modo": "convite", "codigo": "ABCDEFGHIJ"}))
+    assert "AttributeError" in r["erro"]
+    assert "no attribute 'y'" in caplog.text
+    assert "ABCDEFGHIJ" not in caplog.text

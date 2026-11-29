@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 CHAMANDO = "chamando"          # eu liguei e o outro lado ainda nao atendeu
 TOCANDO = "tocando"            # estao me ligando
 CONECTANDO = "conectando"      # atendi, abrindo o audio
+ESPERANDO = "esperando"        # sala de espera de um link: o anfitriao aprova
 EM_CHAMADA = "em chamada"
 ENCERRADA = "encerrada"
 
@@ -32,9 +33,89 @@ FALHA = "falha"
 ATENDER, RECUSAR, DESLIGAR, SILENCIAR, TEMPO, FECHAR, CAMERA = (
     "atender", "recusar", "desligar", "silenciar", "tempo", "fechar",
     "camera")
+ADICIONAR = "adicionar"        # convidar mais gente (WhatsApp, experimental)
+
+# Estados de quem esta numa chamada em grupo (os do WhatsApp)
+CONECTADO, CONVIDADO, TOCANDO_PARA = "connected", "invited", "ringing"
 
 # Compartilhar a tela e o som do computador
 TELA, SOM_PC = "tela", "som_pc"
+
+
+# Chamada recebida que fica tocando sem ninguem mexer na janela (atendida ou
+# ignorada no celular e o aviso de fim nao chegou): recusa e fecha, para nao
+# travar as chamadas seguintes.
+SEGUNDOS_TOCANDO_SEM_INTERACAO = 90
+# Depois de pedir a recusa, se o provedor nao avisar o fim, fecha a chamada na janela
+ESPERA_DO_FIM_FORCADO_MS = 4000
+
+
+def deve_recusar_por_inatividade(estado, entrante, parado_s,
+                                 limite=SEGUNDOS_TOCANDO_SEM_INTERACAO):
+    """True se a chamada recebida segue tocando e ninguem mexeu na janela
+    por `limite` segundos. Chamada conectada nunca expira por isso."""
+    return bool(entrante and estado == TOCANDO and parado_s >= limite)
+
+
+def rotulo_participante(nome, estado):
+    """A linha da lista de quem esta na chamada em grupo."""
+    nome = nome or "Participante"
+    return "%s, %s" % (nome, {
+        CONECTADO: "na chamada", CONVIDADO: "convidado, ainda não entrou",
+        TOCANDO_PARA: "chamando"}.get(estado, "convidado"))
+
+
+def conectados(c):
+    """Quantos participantes da chamada em grupo estao conectados."""
+    return sum(1 for p in c.participantes if p[2] == CONECTADO)
+
+
+def texto_dos_participantes(c):
+    """"3 pessoas na chamada." (vazio fora de chamada em grupo)."""
+    if not c.grupo:
+        return ""
+    n = conectados(c)
+    return "%d %s na chamada." % (n, "pessoa" if n == 1 else "pessoas")
+
+
+# Passando disso, os avisos de quem entra e sai ficam calados
+AVISOS_ATE = 15
+
+
+def fala_da_lista(antes, depois):
+    """O que falar quando a lista de quem esta na chamada em grupo mudou:
+    quem entrou e quem saiu (so os conectados). Listas de (jid, nome,
+    estado); "" se nada a dizer."""
+    def conectados_de(lista):
+        return {jid: nome for jid, nome, estado in lista
+                if estado == CONECTADO}
+    antes, depois = conectados_de(antes), conectados_de(depois)
+    entraram = [depois[j] or "Alguém" for j in depois if j not in antes]
+    sairam = [antes[j] or "Alguém" for j in antes if j not in depois]
+    partes = []
+    if entraram:
+        partes.append("%s entrou na chamada." % ", ".join(entraram)
+                      if len(entraram) == 1 else
+                      "%s entraram na chamada." % ", ".join(entraram))
+    if sairam:
+        partes.append("%s saiu da chamada." % ", ".join(sairam)
+                      if len(sairam) == 1 else
+                      "%s saíram da chamada." % ", ".join(sairam))
+    return " ".join(partes)
+
+
+def fala_dos_convites(resultados):
+    """O que falar depois de convidar. `resultados`: [(nome, estado)]."""
+    ok = [n or "Participante" for n, e in resultados
+          if e in ("invited", "rang")]
+    falhou = [n or "Participante" for n, e in resultados if e == "failed"]
+    partes = []
+    if ok:
+        partes.append("%s %s." % (
+            "Convidei" if len(ok) == 1 else "Convidei", ", ".join(ok)))
+    if falhou:
+        partes.append("Não consegui convidar %s." % ", ".join(falhou))
+    return " ".join(partes) or "Não consegui convidar ninguém."
 
 
 def formatar_duracao(segundos):
@@ -80,6 +161,10 @@ class Chamada:
     som_pc: bool = False            # estamos compartilhando o som do computador
     suporta_tela: bool = False      # a conta sabe compartilhar a tela
     suporta_som_pc: bool = False    # a conta sabe mandar o som do computador
+    grupo: bool = False             # chamada em grupo (WhatsApp)
+    participantes: list = field(default_factory=list)  # (jid, nome, estado)
+    suporta_adicionar: bool = False  # da para convidar mais gente
+    por_link: bool = False          # entrou por um link (grupo com video)
     _agora: object = field(default=time.monotonic, repr=False)
 
     @property
@@ -251,7 +336,9 @@ def apresentar(c):
     """O que mostrar e falar para o estado atual da chamada `c`."""
     quem = _quem(c.nome)
     if c.estado == TOCANDO:
-        de = "Chamada de vídeo de %s" if c.video else "Chamada de %s"
+        de = ("Chamada de vídeo em grupo: %s" if c.grupo else
+              "Chamada de vídeo de %s") if c.video else (
+            "Chamada em grupo: %s" if c.grupo else "Chamada de %s")
         return Apresentacao(
             de % quem,
             ("%s está ligando para você por vídeo." if c.video
@@ -260,11 +347,24 @@ def apresentar(c):
             (ATENDER, RECUSAR), ATENDER, "toque")
     if c.estado == CHAMANDO:
         por_video = " por vídeo" if c.video else ""
+        if c.grupo:
+            return Apresentacao(
+                "Chamando o grupo %s" % quem,
+                "Chamando o grupo %s. Esperando entrarem." % quem,
+                "Chamando o grupo %s." % quem,
+                (DESLIGAR,), DESLIGAR, "chamando")
         return Apresentacao(
             "Chamando %s%s" % (quem, por_video),
             "Chamando %s%s. Esperando atender." % (quem, por_video),
             "Chamando %s%s." % (quem, por_video),
             (DESLIGAR,), DESLIGAR, "chamando")
+    if c.estado == ESPERANDO:
+        return Apresentacao(
+            "Aguardando aprovação em %s" % quem,
+            "Aguardando o anfitrião deixar você entrar em %s." % quem,
+            "Você está na sala de espera de %s. Aguardando o anfitrião "
+            "deixar você entrar." % quem,
+            (DESLIGAR,), DESLIGAR)
     if c.estado == CONECTANDO:
         return Apresentacao(
             "Conectando com %s" % quem,
@@ -278,6 +378,8 @@ def apresentar(c):
         if partilha:
             video += " " + partilha
         botoes = [SILENCIAR]
+        if c.suporta_adicionar:
+            botoes.append(ADICIONAR)
         if c.suporta_som_pc:
             botoes.append(SOM_PC)
         if c.suporta_tela and c.suporta_video:
@@ -285,6 +387,13 @@ def apresentar(c):
         if c.suporta_video:
             botoes.append(CAMERA)
         botoes = tuple(botoes + [TEMPO, DESLIGAR])
+        if c.grupo:
+            quantos = " " + texto_dos_participantes(c)
+            return Apresentacao(
+                "Em chamada em grupo: %s" % quem,
+                "Em chamada em grupo com %s.%s%s" % (quem, quantos, mudo),
+                "Conectado ao grupo %s.%s%s" % (quem, quantos, mudo),
+                botoes, DESLIGAR, "conectado")
         return Apresentacao(
             "Em chamada com %s" % quem,
             "Em chamada com %s.%s%s" % (quem, mudo, video),
@@ -383,6 +492,21 @@ def texto_do_aviso(nome, video):
     return ("%s está te chamando por %s. O TeleZapp PRO ainda não dá suporte "
             "para chamadas do WhatsApp: atenda em outro dispositivo ou abra "
             "uma conversa." % (nome or "Alguém", _tipo(video)))
+
+
+def texto_da_espera(nome, video):
+    """O aviso de uma segunda chamada, com outra em andamento."""
+    return ("%s está ligando por %s enquanto você está em outra chamada. "
+            "Encerrar e aceitar desliga a chamada atual e atende esta; "
+            "Recusar mantém a atual." % (nome or "Alguém", _tipo(video)))
+
+
+def texto_do_fim_da_espera(nome, video, fase):
+    """O aviso atualizado quando a segunda chamada acaba antes da escolha."""
+    coisa = "A chamada de %s de %s" % (_tipo(video), nome or "Alguém")
+    if fase == "recusada":
+        return coisa + " foi recusada."
+    return coisa + " terminou sem ser atendida."
 
 
 def texto_do_fim(nome, video, fase, segundos=0):
