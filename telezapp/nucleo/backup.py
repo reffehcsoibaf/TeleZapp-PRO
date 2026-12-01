@@ -166,8 +166,10 @@ def opcoes_validas(lidas, partes=None):
     from telezapp.nucleo.ia import catalogo
     ordem = lidas.get("ia_ordem")
     if isinstance(ordem, dict):
+        from telezapp.nucleo.ia import externos
         boas["ia_ordem"] = {
-            t: [p for p in v if p in catalogo.PROVEDORES]
+            t: [p for p in v if p in catalogo.PROVEDORES
+                or externos.e_externo(p)]
             for t, v in ordem.items()
             if t in catalogo.TAREFAS and isinstance(v, list)}
     modelos = lidas.get("ia_modelos")

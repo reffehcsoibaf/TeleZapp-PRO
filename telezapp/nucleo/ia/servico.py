@@ -182,7 +182,8 @@ def _erro_http(codigo, detalhe=""):
                                 "Confira o modelo escolhido." % (
                                     codigo, motivo))
     return ErroIA("provedor", "O provedor está com problemas (erro %d)%s "
-                              "Tente de novo mais tarde." % (codigo, motivo))
+                              "Tente de novo mais tarde." % (codigo, motivo),
+                  http=codigo)
 
 
 def executar(genero, caminho, provedor, chave, modelo, perfil="medio",
@@ -219,10 +220,17 @@ def executar(genero, caminho, provedor, chave, modelo, perfil="medio",
         try:
             texto = prov.ler_resposta(provedor, enviar(pedido), genero)
         except ErroIA as e:
-            if e.codigo in ("pedido", "limite") and i + 1 < len(modelos):
-                log.info("modelo %s recusado (%s); tentando o próximo", atual,
-                         e.codigo)
+            # servidor sobrecarregado (503 e afins): outro modelo do mesmo
+            # provedor costuma responder
+            fora_do_ar = e.codigo == "provedor" and e.http in (500, 502, 503,
+                                                               504)
+            if (e.codigo in ("pedido", "limite") or fora_do_ar) and                     i + 1 < len(modelos):
+                log.info("modelo %s recusado (%s, erro %s); tentando o "
+                         "próximo", atual, e.codigo, e.http or "-")
                 continue
+            if e.http:
+                log.info("%s falhou no modelo %s: erro %s, %s", provedor,
+                         atual, e.http, e.texto[:200])
             raise
         return Resultado(texto, cat.PROVEDORES[provedor].nome, atual,
                          bool(quadros))
@@ -246,13 +254,15 @@ def _video_inteiro(provedor, caminho):
 
 def executar_em_ordem(genero, caminho, ordem, chave_de, modelos, perfil,
                       enviar=enviar_pela_rede, ao_tentar=None,
-                      ordem_audio=(), meta=None):
+                      ordem_audio=(), meta=None, externos=None):
     """Tenta os provedores na ordem em que a pessoa os organizou, ate um
     funcionar. `chave_de(provedor)` devolve a chave ("" = sem chave, pula).
     `modelos` e o dicionario ia_modelos. Devolve o Resultado; se nenhum
     funcionou, levanta o erro do ultimo que foi tentado. `meta`, se dado, e
     tentado antes de todos: meta(midia, instrucoes, pergunta) -> texto (a
-    Meta AI, pela conta do WhatsApp); se falhar, vale a ordem."""
+    Meta AI, pela conta do WhatsApp); se falhar, vale a ordem. `externos`
+    ({chave: executor}, como `meta`) tem os bots e a Meta AI no meio da
+    `ordem`, cada um na sua posicao entre os provedores."""
     r = None
     if meta is not None:
         try:
@@ -262,13 +272,54 @@ def executar_em_ordem(genero, caminho, ordem, chave_de, modelos, perfil,
                      e.codigo)
         except Exception:
             log.exception("Meta AI")
-    if r is None:
+    if r is None and externos:
+        r = _em_ordem_com_externos(genero, caminho, ordem, chave_de, modelos,
+                                   perfil, enviar, ao_tentar, externos)
+    elif r is None:
         r = _executar_em_ordem(genero, caminho, ordem, chave_de, modelos,
                                perfil, enviar, ao_tentar)
     if genero == "video" and r.via_quadros and ordem_audio:
         r.texto += "\n\n" + _fala_do_video(
             caminho, ordem_audio, chave_de, modelos, perfil, enviar)
     return r
+
+
+def _em_ordem_com_externos(genero, caminho, ordem, chave_de, modelos, perfil,
+                           enviar, ao_tentar, externos):
+    """A ordem com os externos no meio: os provedores seguidos viram um
+    trecho, tentado por `_executar_em_ordem`; cada externo e tentado na sua
+    vez. A falha de um (que valha tentar outro) passa ao proximo."""
+    ultimo = None
+    trecho = []
+    for item in list(ordem) + [None]:
+        if item is not None and item not in externos:
+            trecho.append(item)
+            continue
+        if trecho:
+            try:
+                return _executar_em_ordem(genero, caminho, trecho, chave_de,
+                                          modelos, perfil, enviar, ao_tentar)
+            except ErroIA as e:
+                if e.codigo not in PROXIMO_PROVEDOR:
+                    raise
+                ultimo = e
+            trecho = []
+        if item is None:
+            break
+        executor = externos[item]
+        nome = getattr(executor, "nome", item)
+        try:
+            return executar_meta(genero, caminho, perfil, executor)
+        except ErroIA as e:
+            log.info("%s falhou (%s); seguindo a ordem", nome, e.codigo)
+            ultimo = ErroIA(e.codigo, e.texto)
+        except Exception:
+            log.exception(nome)
+    if ultimo is not None:
+        raise ultimo
+    raise ErroIA("provedor", "Nenhum provedor com chave está ligado para "
+                             "isso. Escolha e ordene os provedores em "
+                             "Configurações, Inteligência artificial.")
 
 
 def executar_meta(genero, caminho, perfil, meta, mime=None):

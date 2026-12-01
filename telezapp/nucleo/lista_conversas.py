@@ -131,9 +131,9 @@ def texto_do_item(valor, chave):
 def autor_da_mensagem(msg, grupo=False, quem=""):
     """Quem escreveu a ultima mensagem de um grupo ("Você" ou o nome). Fora de
     grupo, ou sem texto para mostrar, fica vazio."""
-    if msg is None or not grupo or \
+    if msg is None or not grupo or msg.tipo == m.AVISO_MEMBROS or \
             not m.conteudo(msg, com_estado=False).strip():
-        return ""
+        return ""       # o aviso de entrada ou saida ja diz quem foi
     return m.meu_nome() if msg.minha else m.nome_visivel(msg.autor or quem)
 
 

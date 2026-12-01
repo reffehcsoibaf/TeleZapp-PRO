@@ -246,6 +246,22 @@ def test_modo_automatico_tenta_o_proximo_modelo_se_o_primeiro_falha(tmp_path):
         servico.executar("imagem", str(arq), "gemini", "K", ["meu"], "curto",
                          enviar=lambda p: (_ for _ in ()).throw(
                              ErroIA("limite", "limite")))
+    # servidor sobrecarregado (503): o proximo modelo responde
+    def sobrecarregado(p):
+        if "3.8" in p.url:
+            raise servico._erro_http(503, '{"error":{"message":"high demand"}}')
+        return {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]}
+    r = servico.executar("imagem", str(arq), "gemini", "K",
+                         cat.cadeia_de_modelos("gemini", {}), "curto",
+                         sobrecarregado)
+    assert r.texto == "ok" and r.modelo != cat.PROVEDORES["gemini"].modelo
+    assert servico._erro_http(503).http == 503
+    # com o modelo escolhido pela pessoa, o 503 sai como erro
+    with pytest.raises(ErroIA) as e503:
+        servico.executar("imagem", str(arq), "gemini", "K", ["meu"], "curto",
+                         lambda p: (_ for _ in ()).throw(
+                             servico._erro_http(503)))
+    assert e503.value.http == 503
     # chave recusada nao adianta tentar outro
     chamadas = []
 
@@ -599,18 +615,16 @@ def test_meta_que_falha_cai_nos_provedores_da_ordem(tmp_path, monkeypatch):
     assert r.texto == "Um cachorro."
 
 
-def test_meta_primeiro_e_opcao_desmarcada_por_padrao():
-    from telezapp import config
-    o = [o for o in config.OPCOES if o.chave == "ia_meta_primeiro"]
-    assert o and o[0].padrao is False
-
-
-def test_bot_do_telegram_e_opcao_desmarcada_e_traz_o_nome():
+def test_bots_nao_tem_caixa_de_tentar_primeiro_so_nome_e_numero():
     from telezapp import config
     o = {o.chave: o for o in config.OPCOES}
-    assert o["ia_bot_primeiro"].padrao is False
+    for velha in ("ia_meta_primeiro", "ia_bot_primeiro",
+                  "ia_bot_whatsapp_primeiro"):
+        assert velha not in o
     assert o["ia_bot_nome"].padrao == "@AmelieTelegramBot"
     assert o["ia_bot_nome"].texto
+    assert o["ia_bot_whatsapp_numero"].padrao == "+553172344065"
+    assert o["ia_bot_whatsapp_numero"].texto
 
 
 def test_bot_externo_da_o_proprio_nome_e_recebe_o_video_inteiro(tmp_path):
@@ -627,3 +641,73 @@ def test_bot_externo_da_o_proprio_nome_e_recebe_o_video_inteiro(tmp_path):
     assert vistos == [("video", "v.mp4")]
     assert (r.texto, r.provedor, r.via_quadros) == (
         "Uma pessoa andando.", "Bot do Telegram (@x)", False)
+
+
+def test_externos_ficam_no_meio_da_ordem_dos_provedores(tmp_path,
+                                                         monkeypatch):
+    from telezapp.nucleo.ia import externos
+    arq = tmp_path / "a.ogg"
+    arq.write_bytes(b"OggS" + b"0" * 64)
+    chamados = []
+
+    def bot(midia, inst, perg):
+        chamados.append("bot")
+        raise ErroIA("tempo", "não respondeu")
+    bot.nome = "Bot do WhatsApp"
+
+    def outro(midia, inst, perg):
+        chamados.append("outro")
+        return "texto do outro"
+    outro.nome = "Bot do Telegram"
+
+    def exec_(genero, caminho, provedor, chave, modelo, perfil, enviar, mime):
+        chamados.append(provedor)
+        raise ErroIA("limite", "acabou")
+    monkeypatch.setattr(servico, "executar", exec_)
+    ordem = ["gemini", externos.WHATSAPP, "groq", externos.TELEGRAM]
+    r = servico.executar_em_ordem(
+        "audio", str(arq), ordem, lambda p: "k", {}, "medio",
+        externos={externos.WHATSAPP: bot, externos.TELEGRAM: outro})
+    assert chamados == ["gemini", "bot", "groq", "outro"]
+    assert r.texto == "texto do outro"
+
+
+def test_externos_migram_para_a_frente_das_listas_e_so_uma_vez():
+    from telezapp.nucleo.ia import externos
+    ligados = {externos.TELEGRAM, externos.WHATSAPP}
+    novo = externos.migrar({"audio": ["gemini"]}, lambda c: c in ligados)
+    assert novo["audio"] == [externos.TELEGRAM, externos.WHATSAPP, "gemini"]
+    assert novo["imagem"] == [externos.TELEGRAM, externos.WHATSAPP]
+    assert "pdf" not in novo
+    assert externos.migrar(novo, lambda c: c in ligados) is None
+    assert externos.migrar({}, lambda c: False) is None
+
+
+def test_lista_de_audio_mostra_os_bots_e_a_de_pdf_nao():
+    from telezapp.nucleo.ia import externos
+    assert [c for c, _ in externos.da_tarefa("audio")] == [
+        externos.TELEGRAM, externos.WHATSAPP, externos.META]
+    assert externos.META in [c for c, _ in externos.da_tarefa("video")]
+    assert externos.META not in [c for c, _ in externos.da_tarefa("traducao")]
+    assert [c for c, _ in externos.da_tarefa("texto")] == []
+    assert [c for c, _ in externos.da_tarefa("traducao")] == [
+        externos.TRADUCAO]
+    assert externos.da_tarefa("pdf") == []
+
+
+def test_meta_ai_e_um_provedor_das_listas_de_midia_e_migra_da_opcao_antiga():
+    from telezapp.nucleo.ia import externos
+    assert externos.e_externo(externos.META)
+    assert "Meta AI" in externos.NOMES[externos.META]
+    novo = externos.migrar({}, lambda c: c == externos.META)
+    assert novo["audio"] == [externos.META]
+    assert "traducao" not in novo and "pdf" not in novo
+
+
+def test_bot_tradutor_migra_para_a_lista_de_traducao_e_so_ele():
+    from telezapp.nucleo.ia import externos
+    novo = externos.migrar({"audio": ["gemini"]},
+                           lambda c: c == externos.TRADUCAO,
+                           (externos.TRADUCAO,))
+    assert novo == {"audio": ["gemini"], "traducao": [externos.TRADUCAO]}
+    assert externos.migrar(novo, lambda c: True, (externos.TRADUCAO,)) is None

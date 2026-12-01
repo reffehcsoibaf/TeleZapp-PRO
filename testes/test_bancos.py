@@ -722,3 +722,13 @@ def test_pedidos_do_cwb_com_contas_separadas_nao_ha_o_que_atender(cfg):
 def test_data_da_primeira_mensagem_passa_pela_fachada(cfg):
     bancos = Bancos(cfg)
     assert bancos.data_primeira_mensagem("t1", "c1") is None
+def test_esquecer_conversas_fora_pela_fachada(cfg):
+    """Telegram chama pela fachada Bancos; faltava a ponte (erro de 29/11)."""
+    b = Bancos(cfg)
+    b.salvar_conversas([m.Conversa("t1", "1", "fica", "telegram", tipo="grupo"),
+                        m.Conversa("t1", "2", "saiu", "telegram", tipo="grupo"),
+                        m.Conversa("t2", "3", "outra", "telegram")])
+    assert b.esquecer_conversas_fora("t1", {"1"}) == 1
+    assert [c.id for c in b.conversas("t1")] == ["1"]
+    assert [c.id for c in b.conversas("t2")] == ["3"]
+    b.fechar()

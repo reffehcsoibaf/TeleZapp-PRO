@@ -545,6 +545,30 @@ def test_mensagem_que_o_telezapp_entende_nao_diz_sem_suporte():
 
 
 # ------------------------------------------------------------- encaminhar
+def test_encaminhar_leva_a_descricao_da_ia_so_sem_legenda_e_se_ligado(tmp_path):
+    import json
+    from telezapp.nucleo import encaminhar as enc
+    arq = tmp_path / "f.jpg"
+    arq.write_bytes(b"JPG")
+    ia = json.dumps({"ia": {"texto": "um gato\nno sofa", "genero": "imagem"}})
+    foto = msg(tipo=m.FOTO, texto="", extras=ia)
+    desligado, _ = enc.preparar(foto, lambda x: str(arq))
+    assert desligado.legenda_ia == ""
+    ligado, _ = enc.preparar(foto, lambda x: str(arq), com_ia=True)
+    assert ligado.texto == "" and ligado.legenda_ia == "Descrição: um gato no sofa"
+    com_legenda, _ = enc.preparar(msg(tipo=m.FOTO, texto="praia", extras=ia),
+                                  lambda x: str(arq), com_ia=True)
+    assert com_legenda.texto == "praia" and com_legenda.legenda_ia == ""
+    voz, _ = enc.preparar(msg(tipo=m.VOZ, extras=json.dumps(
+        {"ia": {"texto": "oi", "genero": "audio"}})), lambda x: str(arq),
+        com_ia=True)
+    assert voz.legenda_ia == ""
+    longa = json.dumps({"ia": {"texto": "a" * 3000, "genero": "imagem"}})
+    f, _ = enc.preparar(msg(tipo=m.FOTO, extras=longa), lambda x: str(arq),
+                        com_ia=True)
+    assert len(f.legenda_ia) <= enc.LIMITE_LEGENDA_IA + 1
+
+
 def test_encaminhar_prepara_texto_midia_baixada_e_explica_o_resto(tmp_path):
     from telezapp.nucleo import encaminhar as enc
     arq = tmp_path / "f.jpg"
@@ -1334,3 +1358,25 @@ def test_fixar_arquivada_tambem_desarquiva_na_conta():
     feitos.clear()
     assert not Janela._aplicar_fixar(janela, c, False)
     assert feitos == [("fixar", False)]
+
+
+def test_ordenar_destinos_alfabetica_ou_mais_recentes_com_status_na_frente():
+    from telezapp.nucleo import encaminhar as enc
+    ds = [("c", "2", "Bruno", "privada"), ("c", "1", "ana", "privada"),
+          ("c", "3", "Carla", "privada"), ("c", enc.STATUS_ID, "Meu status", "status")]
+    datas = {"2": 50, "3": 90}
+    de = lambda d: datas.get(d[1])
+    assert [d[2] for d in enc.ordenar(ds, "alfabetica", de)] == [
+        "Meu status", "ana", "Bruno", "Carla"]
+    assert [d[2] for d in enc.ordenar(ds, "recentes", de)] == [
+        "Meu status", "Carla", "Bruno", "ana"]
+
+
+def test_ordenar_nova_mensagem_sem_conversa_vai_para_o_fim_em_ordem_alfabetica():
+    from telezapp.nucleo import nova_mensagem as nm
+    itens = [("1", "Zeca", ""), ("2", "Ana", ""), ("3", "Bia", ""), ("4", "Caio", "")]
+    datas = {"1": 10, "3": 20}
+    assert [t[1] for t in nm.ordenar(itens, "alfabetica", datas.get)] == [
+        "Ana", "Bia", "Caio", "Zeca"]
+    assert [t[1] for t in nm.ordenar(itens, "recentes", datas.get)] == [
+        "Bia", "Zeca", "Ana", "Caio"]

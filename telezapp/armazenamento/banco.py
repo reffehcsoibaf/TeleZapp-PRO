@@ -368,6 +368,24 @@ class Banco:
         with self._trava, self._con:
             self._con.executemany(sql, [astuple(c) for c in conversas])
 
+    def esquecer_conversas_fora(self, conta_id, ids_mantidos):
+        """Tira da lista guardada as conversas da conta que o servico nao
+        listou mais (grupo de que a pessoa saiu, contato sem conversa...),
+        com os topicos delas. As mensagens ficam. Devolve quantas saíram."""
+        mantidos = set(ids_mantidos)
+        with self._trava, self._con:
+            linhas = self._con.execute(
+                "SELECT id, tipo FROM conversas WHERE conta_id=?",
+                (conta_id,)).fetchall()
+            fora = {i for i, t in linhas if "#" not in i and t != "status"
+                    and i not in mantidos}
+            sai = [i for i, _ in linhas
+                   if i in fora or ("#" in i and i.split("#", 1)[0] in fora)]
+            self._con.executemany(
+                "DELETE FROM conversas WHERE conta_id=? AND id=?",
+                [(conta_id, i) for i in sai])
+        return len(fora)
+
     def conversas(self, conta_id):
         with self._trava:
             linhas = self._con.execute(

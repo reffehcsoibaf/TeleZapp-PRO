@@ -5639,7 +5639,8 @@ class ProvedorWhatsApp(Provedor):
                 if len(self._vistas) > MAX_GUARDADAS:
                     self._vistas = set(list(self._vistas)[-MAX_GUARDADAS // 2:])
             self._enriquecer_mencoes(msg)
-            if e_conversa_de_robo_meta(cid) and not msg.minha:
+            if (e_conversa_de_robo_meta(cid) or self._e_bot_esperado(cid)) \
+                    and not msg.minha:
                 self._resposta_da_meta_ai(msg, cid)
             if grupo and not msg.minha and (
                     self._cita_voce(msg) or self._responde_a_mim(msg)):
@@ -7236,7 +7237,8 @@ class ProvedorWhatsApp(Provedor):
                 log.warning("não consegui guardar a cópia da mídia enviada",
                             exc_info=True)
         espera = getattr(self, "_espera_meta_ai", None)
-        if espera is not None and e_conversa_de_robo_meta(conversa_id):
+        if espera is not None and (e_conversa_de_robo_meta(conversa_id)
+                                   or self._e_bot_esperado(conversa_id)):
             espera["ids"].append(resp.ID)       # para casar a resposta
         with self._trava:
             self._vistas.add(resp.ID)
@@ -7295,31 +7297,59 @@ class ProvedorWhatsApp(Provedor):
             espera["ultima"] = time.monotonic()
         espera["chegou"].set()
 
+    @staticmethod
+    def endereco_do_numero(numero):
+        """O endereco de conversa de um numero de telefone (so os digitos),
+        ou "" se nao parece um numero."""
+        digitos = "".join(c for c in (numero or "") if c.isdigit())
+        return digitos + "@s.whatsapp.net" if len(digitos) >= 8 else ""
+
+    def _e_bot_esperado(self, cid):
+        """Esta conversa e a do bot do WhatsApp a quem se espera resposta?"""
+        espera = getattr(self, "_espera_meta_ai", None)
+        return bool(espera is not None and espera.get("destino")
+                    and espera["destino"] == cid)
+
+    def perguntar_bot(self, numero, caminho, voz, tempo=120, calma=6.0):
+        """Manda o arquivo, sem pergunta, a um bot do WhatsApp (pelo numero)
+        e devolve o texto que ele responder. Como `perguntar_meta_ai`."""
+        destino = self.endereco_do_numero(numero)
+        if not destino:
+            raise RuntimeError("o número do bot do WhatsApp não é válido")
+        return self.perguntar_meta_ai(caminho, voz, None, tempo, calma,
+                                      destino, "o bot do WhatsApp")
+
     def perguntar_meta_ai(self, caminho, voz, pergunta, tempo=120,
-                          calma=4.0):
+                          calma=4.0, destino=None, quem="a Meta AI"):
         """Manda o arquivo (e a pergunta) a conversa com a Meta AI e espera
         a resposta. Bloqueia: chamar fora da janela. A resposta pode vir em
         partes; depois da primeira, espera `calma` segundos sem nada novo.
+        Com `destino` (endereco de conversa), vale para um bot do WhatsApp
+        em vez da Meta AI, e sem `pergunta` o arquivo vai sozinho.
         Devolve o texto, ou levanta RuntimeError com o motivo."""
         from telezapp.midia import envio
         if self.cliente is None or not self._conectada:
             raise RuntimeError("a conta do WhatsApp não está conectada")
         if getattr(self, "_espera_meta_ai", None) is not None:
-            raise RuntimeError("já há um pedido à Meta AI em andamento")
+            raise RuntimeError("já há um pedido à IA do WhatsApp em "
+                               "andamento")
         espera = {"respostas": [], "ultima": 0.0, "ids": [],
-                  "inicio": time.time(), "chegou": threading.Event()}
+                  "inicio": time.time(), "chegou": threading.Event(),
+                  "destino": destino}
         self._espera_meta_ai = espera
         try:
             anexo = envio.preparar(caminho, voz=voz, temporario=False)
-            destino = self.endereco_meta_ai()
+            if destino is None:
+                destino = self.endereco_meta_ai()
             # a voz nao tem legenda: a pergunta vai numa mensagem depois
-            self._enviar_arquivo(destino, anexo, "" if voz else pergunta,
+            self._enviar_arquivo(destino, anexo,
+                                 "" if (voz or not pergunta) else pergunta,
                                  "", None)
-            if voz:
+            if voz and pergunta:
                 self._enviar_texto_agora(destino, pergunta)
-            log.info("pedido enviado à Meta AI (%s)", anexo.tipo)
+            log.info("pedido enviado a %s (%s)", quem, anexo.tipo)
             if not espera["chegou"].wait(tempo):
-                raise RuntimeError("a Meta AI não respondeu a tempo")
+                raise RuntimeError("%s não respondeu a tempo" % quem)
             while time.monotonic() - espera["ultima"] < calma:
                 time.sleep(0.5)
             with self._trava:
@@ -7327,7 +7357,8 @@ class ProvedorWhatsApp(Provedor):
             log.info("resposta da Meta AI: %d partes", len(partes))
             for t in partes:
                 log.info("texto da Meta AI: %s", t[:300])
-            if any(e_aviso_de_termos(t) for t in partes):
+            if espera["destino"] is None and \
+                    any(e_aviso_de_termos(t) for t in partes):
                 raise RuntimeError(
                     "a Meta AI pede que você aceite os termos de uso pelo "
                     "celular")

@@ -34,6 +34,12 @@ def avisar_experimental(dono, opcao):
                   dono)
 
 
+# Os campos dos bots ficam junto dos provedores, nao soltos na categoria.
+OPCOES_DOS_BOTS_DE_IA = {
+    "ia_bot_nome": ("Bot do Telegram", "@nome"),
+    "ia_bot_whatsapp_numero": ("Bot do WhatsApp", "número"),
+    "ia_bot_traducao_nome": ("Bot tradutor do Telegram", "@nome")}
+
 class DialogoConfiguracoes(wx.Dialog):
     def __init__(self, pai, cfg, aplicador, categoria_inicial=None,
                  fala=None, privacidade=None, ia=None, atalhos=None):
@@ -169,7 +175,9 @@ class DialogoConfiguracoes(wx.Dialog):
                               label="Nenhuma configuração encontrada."),
                 0, wx.ALL, 8)
         for o in opcoes:
-            if o.chave not in config.OPCOES_DE_GERENCIAR_CONTAS:
+            if o.chave not in config.OPCOES_DE_GERENCIAR_CONTAS and not (
+                    o.chave in OPCOES_DOS_BOTS_DE_IA and self.ia is not None
+                    and categoria != CATEGORIA_BUSCA):
                 self._criar_opcao(o)
         for i, d in enumerate(destinos):
             self._criar_destino(i, d)
@@ -278,10 +286,18 @@ class DialogoConfiguracoes(wx.Dialog):
             self.lista.SetFocus()
 
     def _focar_ia(self, tarefa):
-        self._ia_listas[tarefa][0].SetFocus()
+        from telezapp.nucleo.ia import catalogo
+        self.cx_ia_tarefa.SetSelection(catalogo.TAREFAS.index(tarefa))
+        self._ia_preencher("")
+        self.lista_ia.SetFocus()
 
     def _focar_provedor_ia(self, provedor):
-        self._ia_botoes[provedor].SetFocus()
+        from telezapp.nucleo.ia import catalogo
+        tarefa = next(t for t in catalogo.TAREFAS
+                      if provedor in dict(catalogo.provedores_da_tarefa(t)))
+        self.cx_ia_tarefa.SetSelection(catalogo.TAREFAS.index(tarefa))
+        self._ia_preencher(provedor)
+        self.lista_ia.SetFocus()
         self._configurar_provedor_ia(provedor)
 
     # ------------------------------------------------------------ atalhos
@@ -837,81 +853,192 @@ class DialogoConfiguracoes(wx.Dialog):
 
     # ------------------------------------ provedores de IA
     def _criar_ia(self):
-        """Ordem dos provedores de cada tarefa e, depois, um botao por
-        provedor que abre a janela dele (chave, modelo e testes)."""
+        """Uma lista de provedores por tarefa, como a de sons: Espaço ativa e
+        desativa, Configurar abre o que é do provedor (chave e modelo, ou o
+        @nome do bot) e Subir e Descer põem na ordem em que são tentados."""
         from telezapp.nucleo.ia import catalogo
-        p = self.painel
-        self._ia_listas = {}
-        self._ia_botoes = {}
-        self.lay_painel.Add(wx.StaticText(
-            p, label="Provedores de cada tarefa: marque os que podem "
-                     "receber os arquivos e ponha na ordem em que devem ser "
-                     "tentados. Se um falhar, o TeleZapp PRO passa para o "
-                     "próximo. Sem nenhum marcado, a tarefa fica desligada."),
+        p, lay = self.painel, self.lay_painel
+        self._ia_chaves, self._ia_ligados, self._ia_nomes = [], [], {}
+        lay.Add(wx.StaticText(
+            p, label="Provedores de cada tarefa. Escolha a tarefa e, na "
+                     "lista, use Espaço para ativar ou desativar cada "
+                     "provedor, Configurar para a chave e o modelo (ou o "
+                     "@nome do bot) e Subir e Descer para a ordem em que "
+                     "são tentados. Se um falhar, o TeleZapp PRO passa para o "
+                     "próximo. Sem nenhum ativado, a tarefa fica desligada. "
+                     "Os bots são serviços de terceiros: cada arquivo (ou "
+                     "texto, no tradutor) vai para quem os mantém, pela sua "
+                     "conta, e o pedido e a resposta ficam na sua conversa "
+                     "com eles. Ative só se aceita isso. O bot tradutor só "
+                     "traduz: ativado, é tentado antes dos provedores ao "
+                     "traduzir."),
             0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
-        for tarefa in catalogo.TAREFAS:
-            nome = catalogo.NOMES_DE_TAREFA[tarefa]
-            capazes = catalogo.provedores_da_tarefa(tarefa)
-            nomes = dict(capazes)
-            ligados = [c for c in self.modelo.ia_ordem(tarefa) if c in nomes]
-            chaves = ligados + [c for c, _ in capazes if c not in ligados]
-            self.lay_painel.Add(wx.StaticText(p, label=nome + ":"), 0,
-                                wx.LEFT | wx.RIGHT | wx.TOP, 8)
-            lista = wx.CheckListBox(p, choices=[nomes[c] for c in chaves],
-                                    size=(380, -1), name=nome)
-            for k, c in enumerate(chaves):
-                lista.Check(k, c in ligados)
-            if chaves:
-                lista.SetSelection(0)
-            self._ia_listas[tarefa] = (lista, chaves)
-            lista.Bind(wx.EVT_CHECKLISTBOX, lambda e, t=tarefa:
-                       self._ia_ordem_mudou(t))
-            linha = wx.BoxSizer(wx.HORIZONTAL)
-            linha.Add(lista, 0, wx.RIGHT, 8)
-            for rotulo, passo in (("Subir", -1), ("Descer", 1)):
-                b = wx.Button(p, label="%s na ordem: %s" % (rotulo, nome))
-                b.Bind(wx.EVT_BUTTON, lambda e, t=tarefa, d=passo:
-                       self._ia_mover(t, d))
-                linha.Add(b, 0, wx.RIGHT | wx.ALIGN_BOTTOM, 6)
-            self.lay_painel.Add(linha, 0, wx.LEFT | wx.RIGHT, 8)
-        self.lay_painel.Add(wx.StaticText(
-            p, label="Provedores (chave e modelo de cada um):"), 0,
-            wx.LEFT | wx.RIGHT | wx.TOP, 12)
-        for prov in catalogo.PROVEDORES.values():
-            b = wx.Button(p, label=self._rotulo_provedor_ia(prov.chave))
-            b.Bind(wx.EVT_BUTTON, lambda e, k=prov.chave:
-                   self._configurar_provedor_ia(k))
-            self._ia_botoes[prov.chave] = b
-            self.lay_painel.Add(b, 0, wx.ALL, 6)
+        lay.Add(wx.StaticText(p, label="Tarefa:"), 0,
+                wx.LEFT | wx.RIGHT | wx.TOP, 8)
+        self.cx_ia_tarefa = wx.Choice(
+            p, choices=[catalogo.NOMES_DE_TAREFA[t] for t in catalogo.TAREFAS],
+            name="Tarefa")
+        self.cx_ia_tarefa.SetSelection(0)
+        lay.Add(self.cx_ia_tarefa, 0, wx.EXPAND | wx.ALL, 8)
+        lay.Add(wx.StaticText(
+            p, label="Provedores (Espaço ativa e desativa):"), 0,
+            wx.LEFT | wx.RIGHT, 8)
+        self.lista_ia = wx.ListBox(p, name="Provedores", size=(-1, 230))
+        lay.Add(self.lista_ia, 1, wx.EXPAND | wx.ALL, 8)
+        linha = wx.WrapSizer(wx.HORIZONTAL)
+        self.btn_ia_configurar = wx.Button(p, label="Configurar...")
+        self.btn_ia_subir = wx.Button(p, label="Subir na ordem")
+        self.btn_ia_descer = wx.Button(p, label="Descer na ordem")
+        for b in (self.btn_ia_configurar, self.btn_ia_subir,
+                  self.btn_ia_descer):
+            linha.Add(b, 0, wx.RIGHT | wx.BOTTOM, 8)
+        lay.Add(linha, 0, wx.LEFT | wx.RIGHT, 8)
+        self.cx_ia_tarefa.Bind(wx.EVT_CHOICE,
+                               lambda e: self._ia_preencher(""))
+        self.lista_ia.Bind(wx.EVT_LISTBOX_DCLICK,
+                           lambda e: self._ia_configurar())
+        self.btn_ia_configurar.Bind(wx.EVT_BUTTON,
+                                    lambda e: self._ia_configurar())
+        self.btn_ia_subir.Bind(wx.EVT_BUTTON, lambda e: self._ia_mover(-1))
+        self.btn_ia_descer.Bind(wx.EVT_BUTTON, lambda e: self._ia_mover(1))
+        self._ia_preencher("")
 
-    def _rotulo_provedor_ia(self, provedor):
-        """"Google Gemini: chave guardada, modelo automático..." """
+    def _tarefa_ia(self):
         from telezapp.nucleo.ia import catalogo
-        pendentes = self.modelo.ia_chaves
-        if provedor in pendentes:
-            chave = ("chave será apagada ao aplicar"
-                     if pendentes[provedor] == "" else
-                     "chave nova, será guardada ao aplicar")
-        else:
-            chave = "chave guardada" if self.ia.tem(provedor) else "sem chave"
-        escolhido = self.modelo.ia_modelos.get(
-            provedor, self.ia.modelo(provedor))
-        if provedor == catalogo.PERSONALIZADO:
-            return "%s: %s, %s, %s. Configurar..." % (
-                catalogo.PROVEDORES[provedor].nome,
-                "endereço guardado" if self.modelo.ia_url_atual()
-                else "sem endereço", chave,
-                "modelo " + escolhido if escolhido else "sem modelo")
-        return "%s: %s, modelo %s. Configurar..." % (
-            catalogo.PROVEDORES[provedor].nome, chave,
-            escolhido or "automático")
+        return catalogo.TAREFAS[max(self.cx_ia_tarefa.GetSelection(), 0)]
 
-    def _atualizar_botoes_ia(self):
-        for provedor, botao in getattr(self, "_ia_botoes", {}).items():
-            try:
-                botao.SetLabel(self._rotulo_provedor_ia(provedor))
-            except RuntimeError:
-                pass         # a categoria foi trocada e os botoes sumiram
+    def _ia_chave(self):
+        i = self.lista_ia.GetSelection()
+        return self._ia_chaves[i] if 0 <= i < len(self._ia_chaves) else None
+
+    def _ia_dizer(self, texto):
+        if self.fala is not None:
+            self.fala.falar(texto, interromper=True)
+
+    def _situacao_ia(self, chave):
+        """O que a lista diz de um provedor depois do nome: se a chave está
+        guardada e o modelo (ou o @nome e o número do bot)."""
+        from telezapp.nucleo.ia import catalogo, externos
+        if chave == externos.META:
+            ha = any(d.get("servico") == "whatsapp"
+                     and d.get("ativa", True) is not False
+                     for d in self.modelo.cfg.contas())
+            return ("pela conta do WhatsApp" if ha
+                    else "sem conta do WhatsApp conectada")
+        if externos.e_externo(chave):
+            opcao = next(o for o in config.OPCOES
+                         if o.chave == externos.OPCAO_DO_BOT[chave])
+            valor = (self.modelo.valor(opcao.chave) or "").strip()
+            campo = "número" if chave == externos.WHATSAPP else "@nome"
+            partes = [valor if valor else "sem " + campo]
+            if not self.modelo._ha_conta_para(opcao):
+                partes.append("sem conta do %s conectada" % (
+                    "WhatsApp" if chave == externos.WHATSAPP else "Telegram"))
+            return ", ".join(partes)
+        pendentes = self.modelo.ia_chaves
+        if chave in pendentes:
+            tem = ("chave será apagada ao aplicar" if pendentes[chave] == ""
+                   else "chave nova, será guardada ao aplicar")
+        else:
+            tem = "chave guardada" if self.ia.tem(chave) else "sem chave"
+        escolhido = self.modelo.ia_modelos.get(chave, self.ia.modelo(chave))
+        if chave == catalogo.PERSONALIZADO:
+            return "%s, %s, %s" % (
+                "endereço guardado" if self.modelo.ia_url_atual()
+                else "sem endereço", tem,
+                "modelo " + escolhido if escolhido else "sem modelo")
+        return "%s, modelo %s" % (tem, escolhido or "automático")
+
+    def _texto_item_ia(self, chave):
+        if chave in self._ia_ligados:
+            estado = "ativado, posição %d de %d" % (
+                self._ia_ligados.index(chave) + 1, len(self._ia_ligados))
+        else:
+            estado = "desativado"
+        return "%s, %s, %s" % (self._ia_nomes[chave], estado,
+                               self._situacao_ia(chave))
+
+    def _ia_preencher(self, manter=None):
+        """Mostra os provedores da tarefa escolhida: os ativados primeiro,
+        na ordem; `manter` é a chave que continua selecionada."""
+        if manter is None:
+            manter = self._ia_chave()
+        self._ia_chaves, self._ia_ligados, self._ia_nomes = \
+            self._chaves_da_tarefa_ia(self._tarefa_ia())
+        self.lista_ia.Set([self._texto_item_ia(c) for c in self._ia_chaves])
+        if self._ia_chaves:
+            self.lista_ia.SetSelection(
+                self._ia_chaves.index(manter)
+                if manter in self._ia_chaves else 0)
+        for b in (self.btn_ia_configurar, self.btn_ia_subir,
+                  self.btn_ia_descer):
+            b.Enable(bool(self._ia_chaves))
+
+    def _ia_alternar(self):
+        chave = self._ia_chave()
+        if chave is None:
+            return
+        ligados = list(self._ia_ligados)
+        if chave in ligados:
+            ligados.remove(chave)
+        else:
+            ligados.append(chave)
+        self.modelo.ia_definir_ordem(self._tarefa_ia(), ligados)
+        self._ia_preencher(chave)
+        self._ia_dizer("ativado, posição %d de %d" % (
+            ligados.index(chave) + 1, len(ligados))
+            if chave in ligados else "desativado")
+
+    def _ia_mover(self, passo):
+        chave = self._ia_chave()
+        if chave is None:
+            return
+        if chave not in self._ia_ligados:
+            self._ia_dizer("Ative o provedor para pôr na ordem.")
+            return
+        ligados = list(self._ia_ligados)
+        i = ligados.index(chave)
+        j = i + passo
+        if not 0 <= j < len(ligados):
+            self._ia_dizer("Não dá para mover mais nessa direção.")
+            return
+        ligados[i], ligados[j] = ligados[j], ligados[i]
+        self.modelo.ia_definir_ordem(self._tarefa_ia(), ligados)
+        self._ia_preencher(chave)
+        self._ia_dizer("%s, posição %d de %d." % (
+            self._ia_nomes[chave], j + 1, len(ligados)))
+
+    def _ia_configurar(self):
+        from telezapp.nucleo.ia import externos
+        chave = self._ia_chave()
+        if chave is None:
+            return
+        if chave == externos.META:
+            self._ia_dizer(
+                "A Meta AI não tem o que configurar: usa a conversa dela na "
+                "sua conta do WhatsApp conectada. Marque para ligar. "
+                "Privacidade: cada arquivo vai para a Meta, e o pedido "
+                "aparece na conversa com a Meta AI. Se ela pedir para "
+                "aceitar os termos pelo celular, vale a ordem da lista.")
+        elif externos.e_externo(chave):
+            self._configurar_bot_ia(chave)
+        else:
+            self._configurar_provedor_ia(chave)
+
+    def _configurar_bot_ia(self, chave):
+        from telezapp.nucleo.ia import externos
+        campo = externos.OPCAO_DO_BOT[chave]
+        opcao = next(o for o in config.OPCOES if o.chave == campo)
+        dlg = wx.TextEntryDialog(
+            self, opcao.descricao, OPCOES_DOS_BOTS_DE_IA[campo][0],
+            self.modelo.valor(campo) or "")
+        try:
+            if dlg.ShowModal() == wx.ID_OK:
+                self.modelo.definir(campo, dlg.GetValue().strip())
+        finally:
+            dlg.Destroy()
+        self._ia_preencher(chave)
+        self.lista_ia.SetFocus()
 
     def _configurar_provedor_ia(self, provedor):
         from telezapp.nucleo.ia import catalogo
@@ -942,43 +1069,27 @@ class DialogoConfiguracoes(wx.Dialog):
                     self.modelo.ia_definir_url(dlg.url)
         finally:
             dlg.Destroy()
-        self._atualizar_botoes_ia()
-        botao = self._ia_botoes.get(provedor)
-        if botao is not None:
-            botao.SetFocus()
+        self._ia_preencher(provedor)
+        self.lista_ia.SetFocus()
 
     def _depois_de_aplicar_ia(self):
-        """Aplicado: as chaves digitadas ja estao guardadas; os botoes leem a
+        """Aplicado: as chaves digitadas ja estao guardadas; a lista le a
         situacao de novo."""
-        self._atualizar_botoes_ia()
+        try:
+            self._ia_preencher()
+        except (AttributeError, RuntimeError):
+            pass         # a categoria foi trocada e a lista sumiu
 
-    def _ia_ordem_mudou(self, tarefa):
-        lista, chaves = self._ia_listas[tarefa]
-        self.modelo.ia_definir_ordem(tarefa, [
-            c for k, c in enumerate(chaves) if lista.IsChecked(k)])
-
-    def _ia_mover(self, tarefa, passo):
-        lista, chaves = self._ia_listas[tarefa]
-        i = lista.GetSelection()
-        j = i + passo
-        if i < 0 or not 0 <= j < len(chaves):
-            if self.fala is not None:
-                self.fala.falar("Não dá para mover mais nessa direção.",
-                                interromper=True)
-            return
-        marcas = [lista.IsChecked(k) for k in range(len(chaves))]
-        nomes = [lista.GetString(k) for k in range(len(chaves))]
-        chaves[i], chaves[j] = chaves[j], chaves[i]
-        marcas[i], marcas[j] = marcas[j], marcas[i]
-        nomes[i], nomes[j] = nomes[j], nomes[i]
-        for k in range(len(chaves)):
-            lista.SetString(k, nomes[k])
-            lista.Check(k, marcas[k])
-        lista.SetSelection(j)
-        self._ia_ordem_mudou(tarefa)
-        if self.fala is not None:
-            self.fala.falar("%s, posição %d de %d." % (
-                nomes[j], j + 1, len(chaves)), interromper=True)
+    def _chaves_da_tarefa_ia(self, tarefa):
+        """(chaves na ordem, chaves marcadas, nomes): os marcados primeiro,
+        na ordem guardada, e depois os que faltam."""
+        from telezapp.nucleo.ia import catalogo, externos
+        capazes = catalogo.provedores_da_tarefa(tarefa) + \
+            externos.da_tarefa(tarefa)
+        nomes = dict(capazes)
+        ligados = [c for c in self.modelo.ia_ordem(tarefa) if c in nomes]
+        chaves = ligados + [c for c, _ in capazes if c not in ligados]
+        return chaves, ligados, nomes
 
     # ------------------------------------ privacidade das contas
     def _criar_privacidade_conta(self):
@@ -1179,6 +1290,13 @@ class DialogoConfiguracoes(wx.Dialog):
                 getattr(self, "lista_sons", None) is not None and \
                 self.FindFocus() is self.lista_sons:
             self._sons_alternar()          # Enter ativa e desativa o evento
+            return
+        if evento.GetKeyCode() in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER,
+                                   wx.WXK_SPACE) and \
+                not evento.HasModifiers() and \
+                getattr(self, "lista_ia", None) is not None and \
+                self.FindFocus() is self.lista_ia:
+            self._ia_alternar()            # ativa e desativa o provedor
             return
         if (evento.GetKeyCode() == wx.WXK_DOWN and not evento.HasModifiers()
                 and self.FindFocus() is self.busca):

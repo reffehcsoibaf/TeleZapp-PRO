@@ -386,17 +386,14 @@ def pacotes_padrao():
 def test_opcoes_de_um_servico_so_aparecem_com_conta_dele(mod):
     def chaves(cat="Inteligência artificial"):
         return {o.chave for o in mod.opcoes(cat)}
-    assert not {"ia_meta_primeiro", "ia_bot_primeiro",
-                "ia_bot_nome"} & chaves()
-    assert not {"ia_meta_primeiro", "ia_bot_primeiro"} & {
-        o.chave for o in config.buscar_opcoes("primeiro") if mod._ha_conta_para(o)}
+    assert not {"ia_bot_nome", "ia_bot_whatsapp_numero"} & chaves()
     mod.cfg.salvar_conta({"id": "t1", "servico": "telegram"})
-    assert {"ia_bot_primeiro", "ia_bot_nome"} <= chaves()
-    assert "ia_meta_primeiro" not in chaves()
+    assert "ia_bot_nome" in chaves()
+    assert "ia_bot_whatsapp_numero" not in chaves()
     mod.cfg.salvar_conta({"id": "w1", "servico": "whatsapp"})
-    assert "ia_meta_primeiro" in chaves()
+    assert "ia_bot_whatsapp_numero" in chaves()
     mod.busca = "bot do telegram"
-    assert "ia_bot_primeiro" in {o.chave for o in mod.opcoes(CATEGORIA_BUSCA)}
+    assert "ia_bot_nome" in {o.chave for o in mod.opcoes(CATEGORIA_BUSCA)}
 
 
 def test_chamada_do_telegram_recebida_e_ignorada_com_o_aviso_desligado(
@@ -424,8 +421,8 @@ def test_conta_desativada_esconde_as_opcoes_do_servico(mod):
     def chaves():
         return {o.chave for o in mod.opcoes("Inteligência artificial")}
     mod.cfg.salvar_conta({"id": "t1", "servico": "telegram"})
-    assert "ia_bot_primeiro" in chaves()
+    assert "ia_bot_nome" in chaves()
     mod.cfg.salvar_conta({"id": "t1", "servico": "telegram", "ativa": False})
-    assert "ia_bot_primeiro" not in chaves()
+    assert "ia_bot_nome" not in chaves()
     mod.cfg.salvar_conta({"id": "t1", "servico": "telegram", "ativa": True})
-    assert "ia_bot_primeiro" in chaves()
+    assert "ia_bot_nome" in chaves()

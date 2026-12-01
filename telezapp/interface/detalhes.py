@@ -252,6 +252,7 @@ class DialogoLista(wx.Dialog):
         if wx.TheClipboard.Open():
             try:
                 wx.TheClipboard.SetData(wx.TextDataObject("\r\n".join(linhas)))
+                wx.TheClipboard.Flush()    # continua ali depois de fechar o app
             finally:
                 wx.TheClipboard.Close()
             self.falar("1 item copiado." if len(linhas) == 1 else

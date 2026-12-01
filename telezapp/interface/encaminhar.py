@@ -3,7 +3,7 @@
 """Janela para escolher para quais conversas encaminhar."""
 import wx
 
-from telezapp.nucleo import encaminhar as enc
+from telezapp.nucleo import encaminhar as enc, nova_mensagem as nm
 
 
 class DialogoEncaminhar(wx.Dialog):
@@ -12,12 +12,14 @@ class DialogoEncaminhar(wx.Dialog):
 
     def __init__(self, pai, destinos, rotulo_de, resumo, categorias=None,
                  titulo="Encaminhar", instrucao=None, rotulo_ok="&Encaminhar",
-                 minimo=1, limite=0, marcados=()):
+                 minimo=1, limite=0, marcados=(), data_de=None):
         """destinos: ver nucleo.encaminhar.destinos; rotulo_de(destino) ->
         texto da linha; resumo: o que esta sendo encaminhado; categorias:
         ver nucleo.encaminhar.categorias (sem ela nao ha o filtro Mostrar).
         titulo, instrucao, rotulo_ok, minimo, limite (0 = sem limite) e
-        marcados servem a quem usa a janela para escolher outra coisa."""
+        marcados servem a quem usa a janela para escolher outra coisa.
+        data_de(destino) -> data da ultima atividade: com ela a janela tem
+        os botoes de radio para ordenar (alfabetica ou mais recentes)."""
         super().__init__(pai, title=titulo,
                          style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
         self.todos, self.rotulo_de = destinos, rotulo_de
@@ -26,6 +28,7 @@ class DialogoEncaminhar(wx.Dialog):
         self._mostrados = []
         self.categorias = categorias
         self.modo = None
+        self.data_de, self.ordem = data_de, None
         lay = wx.BoxSizer(wx.VERTICAL)
         lay.Add(wx.StaticText(self, label=instrucao or (
             "Encaminhar %s. Digite para buscar e marque com Espaço as "
@@ -37,6 +40,12 @@ class DialogoEncaminhar(wx.Dialog):
                                   name="Mostrar")
             self.modo.SetSelection(0)
             lay.Add(self.modo, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 10)
+        if data_de is not None:
+            self.ordem = wx.RadioBox(
+                self, label="Ordenar por",
+                choices=[r for _, r in nm.ORDENS], name="Ordenar por",
+                majorDimension=1, style=wx.RA_SPECIFY_ROWS)
+            lay.Add(self.ordem, 0, wx.EXPAND | wx.ALL, 10)
         lay.Add(wx.StaticText(self, label="Buscar conversa ou contato"), 0,
                 wx.LEFT | wx.RIGHT, 10)
         self.busca = wx.TextCtrl(self, name="Buscar conversa ou contato")
@@ -56,6 +65,8 @@ class DialogoEncaminhar(wx.Dialog):
         self.busca.Bind(wx.EVT_TEXT, lambda e: self._preencher())
         if self.modo is not None:
             self.modo.Bind(wx.EVT_CHOICE, lambda e: self._preencher())
+        if self.ordem is not None:
+            self.ordem.Bind(wx.EVT_RADIOBOX, lambda e: self._preencher())
         self.lista.Bind(wx.EVT_CHECKLISTBOX, self._ao_marcar)
         self.Bind(wx.EVT_BUTTON, self._ok, id=wx.ID_OK)
         self._preencher()
@@ -67,6 +78,9 @@ class DialogoEncaminhar(wx.Dialog):
         if self.modo is not None:
             base = enc.do_modo(base, enc.MODOS[max(
                 self.modo.GetSelection(), 0)][0], self.categorias)
+        if self.ordem is not None:
+            base = enc.ordenar(base, nm.ORDENS[max(
+                self.ordem.GetSelection(), 0)][0], self.data_de)
         self._mostrados = enc.filtrar(base, self.busca.GetValue())
         self.lista.Set([self.rotulo_de(d) for d in self._mostrados])
         for i, d in enumerate(self._mostrados):

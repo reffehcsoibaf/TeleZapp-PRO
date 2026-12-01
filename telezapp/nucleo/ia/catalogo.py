@@ -7,12 +7,14 @@ from dataclasses import dataclass
 # As tarefas que a pessoa liga, cada uma com o seu provedor
 AUDIO, IMAGEM, VIDEO, PDF = "audio", "imagem", "video", "pdf"
 TEXTO = "texto"             # redigir, resumir e corrigir textos (sem midia)
-TAREFAS = (AUDIO, IMAGEM, VIDEO, PDF, TEXTO)
+TRADUCAO = "traducao"       # traduzir textos (os mesmos provedores do texto)
+TAREFAS = (AUDIO, IMAGEM, VIDEO, PDF, TEXTO, TRADUCAO)
 NOMES_DE_TAREFA = {AUDIO: "Transcrição de voz e áudio",
                    IMAGEM: "Descrição de imagens e figurinhas",
                    VIDEO: "Descrição de vídeos",
                    PDF: "PDF em texto acessível",
-                   TEXTO: "Redigir, resumir e corrigir textos"}
+                   TEXTO: "Redigir, resumir e corrigir textos",
+                   TRADUCAO: "Traduzir textos"}
 # O que a midia e para o provedor: figurinha e imagem
 GENEROS = ("audio", "imagem", "figurinha", "video", "pdf")
 TAREFA_DO_GENERO = {"audio": AUDIO, "imagem": IMAGEM, "figurinha": IMAGEM,
@@ -183,7 +185,7 @@ def aceita(provedor, genero):
 def provedores_da_tarefa(tarefa):
     """[(chave, nome)] dos provedores que fazem a tarefa."""
     genero = {AUDIO: "audio", IMAGEM: "imagem", VIDEO: "video",
-              PDF: "pdf", TEXTO: "texto"}[tarefa]
+              PDF: "pdf", TEXTO: "texto", TRADUCAO: "texto"}[tarefa]
     return [(p.chave, p.nome) for p in PROVEDORES.values()
             if aceita(p.chave, genero)]
 

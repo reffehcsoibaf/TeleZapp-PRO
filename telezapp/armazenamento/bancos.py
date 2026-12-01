@@ -153,6 +153,10 @@ class Bancos:
                 conversas, lambda c: c.conta_id).items():
             self._de(conta_id).salvar_conversas(do_grupo)
 
+    def esquecer_conversas_fora(self, conta_id, ids_mantidos):
+        return self._de(conta_id).esquecer_conversas_fora(conta_id,
+                                                          ids_mantidos)
+
     def conversas(self, conta_id):
         return self._de(conta_id).conversas(conta_id)
 

@@ -52,6 +52,21 @@ MODOS = (("tudo", "Contatos, conversas e grupos"),
          ("grupos", "Só grupos"))
 
 
+# Em que ordem a janela mostra a lista: valor e texto.
+ORDENS = (("alfabetica", "Ordem alfabética"),
+          ("recentes", "Mais recentes primeiro"))
+
+
+def ordenar(itens, ordem, data_de, nome_de=lambda t: t[1], id_de=lambda t: t[0]):
+    """Os itens em ordem alfabetica ou, com ordem "recentes", pela conversa
+    mais recente primeiro (quem nao tem conversa vai para o fim, em ordem
+    alfabetica). `data_de(id)` -> data da ultima atividade, ou None."""
+    alfa = sorted(itens, key=lambda t: (nome_de(t) or "").lower())
+    if ordem != "recentes":
+        return alfa
+    return sorted(alfa, key=lambda t: -(data_de(id_de(t)) or 0))
+
+
 def grupos_candidatos(busca, conversas, grupos=(), so_com_conversa=False):
     """[(id, nome, "grupo")] dos grupos cujo nome casa com a busca: os das
     conversas (tipo grupo) e, se nao `so_com_conversa`, os `grupos`

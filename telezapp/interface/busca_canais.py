@@ -305,6 +305,7 @@ class DialogoBuscaDeCanais(wx.Dialog):
         if wx.TheClipboard.Open():
             try:
                 wx.TheClipboard.SetData(wx.TextDataObject(c.link))
+                wx.TheClipboard.Flush()    # continua ali depois de fechar o app
             finally:
                 wx.TheClipboard.Close()
             self.falar("Link copiado.")

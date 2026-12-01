@@ -1461,6 +1461,11 @@ class ProvedorTelegram(Provedor):
                         lista += topicos
                 lista.append(c)
         self.banco.salvar_conversas(lista)
+        if vistas:      # lista vazia = algo errado: nao apaga nada
+            n = self.banco.esquecer_conversas_fora(self.conta.id, vistas)
+            if n:
+                log.info("conversas esquecidas (o Telegram nao as lista): %d",
+                         n)
         log.info("conversas: %d em %.2fs", len(lista),
                  time.perf_counter() - inicio)
         await self._atualizar_pastas(dialogos)

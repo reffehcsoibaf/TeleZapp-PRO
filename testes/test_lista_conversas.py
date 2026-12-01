@@ -284,6 +284,9 @@ def test_autor_da_ultima_mensagem_em_grupo():
     assert lc.autor_da_mensagem(msg("oi", autor=""), True, "Bia") == "Bia"
     assert lc.autor_da_mensagem(msg("oi", minha=True), True) == "Você"
     assert lc.autor_da_mensagem(msg("oi", autor="Ana"), False) == ""
+    aviso = msg("Ana entrou no grupo.", autor="Ana")
+    aviso.tipo = lc.m.AVISO_MEMBROS
+    assert lc.autor_da_mensagem(aviso, True) == ""
     assert lc.previa_da_mensagem(msg("oi", autor="Ana"), True) == "oi"
     assert lc.previa_da_mensagem(msg("oi", minha=True), True) == "oi"
     lay = {"ordem": ["nome", "autor", "previa"],

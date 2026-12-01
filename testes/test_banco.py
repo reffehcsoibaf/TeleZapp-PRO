@@ -247,3 +247,19 @@ def test_avisos_de_membros_so_do_grupo_so_do_tipo_e_so_dos_dias_pedidos(
     assert [x.texto for x in achados] == ["Bia saiu do grupo.",
                                           "Bia entrou no grupo."]
     assert b.avisos_de_membros("t1", "g3", agora - 60 * dia) == []
+
+
+def test_esquecer_conversas_que_o_servico_nao_lista_mais(tmp_path):
+    from telezapp.armazenamento.banco import Banco
+    from telezapp.nucleo import modelos as m
+    b = Banco(str(tmp_path / "e.db"))
+    b.salvar_conversas([
+        m.Conversa("t1", "1", "fica", "telegram", tipo="grupo"),
+        m.Conversa("t1", "1#5", "topico de quem fica", "telegram"),
+        m.Conversa("t1", "2", "saiu", "telegram", tipo="grupo"),
+        m.Conversa("t1", "2#7", "topico de quem saiu", "telegram"),
+        m.Conversa("t1", "9", "historia", "telegram", tipo="status"),
+        m.Conversa("w1", "3", "outra conta", "whatsapp")])
+    assert b.esquecer_conversas_fora("t1", {"1"}) == 1
+    assert sorted(c.id for c in b.conversas("t1")) == ["1", "1#5", "9"]
+    assert [c.id for c in b.conversas("w1")] == ["3"]

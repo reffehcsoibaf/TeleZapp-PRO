@@ -1298,6 +1298,9 @@ def test_copiar_texto_da_caixa_fala_e_vai_para_a_area_de_transferencia(
         def SetData(self, d):
             copiados.append(d)
 
+        def Flush(self):
+            return True
+
         def Close(self):
             pass
     monkeypatch.setattr(jm.wx, "TheClipboard", Area(), raising=False)
@@ -1363,7 +1366,7 @@ def _preparar_fila_de_ia(j, monkeypatch, mensagens):
     j.b.publicar(ev.MensagensCarregadas("t1", "20", mensagens))
     jm.wx.mensagens.clear()
     monkeypatch.setattr(j, "_ia_tem_provedor", lambda g: True)
-    monkeypatch.setattr(j, "_externo_para", lambda g: None)
+    monkeypatch.setattr(j, "_externos_do_genero", lambda g: {})
     monkeypatch.setattr(j, "_consentir_midias", lambda ms: True)
     monkeypatch.setattr(j, "_ia_resultado", lambda *a, **k: None)
     j.fala.falar = lambda t, interromper=False: None
@@ -4043,7 +4046,7 @@ def test_encaminhar_envia_para_as_conversas_escolhidas(j, monkeypatch):
     _abrir_com_caixa(j)
 
     class Dialogo:
-        def __init__(self, pai, destinos, rotulo_de, resumo, categorias=None):
+        def __init__(self, pai, destinos, rotulo_de, resumo, categorias=None, **k):
             assert any(d[1] == "10" for d in destinos)
             assert rotulo_de(destinos[0])
             self.resumo = resumo
@@ -6545,7 +6548,7 @@ def ia_texto(j, monkeypatch):
     resultado na hora."""
     from telezapp.nucleo.ia import servico as servico_ia
     j.cofre_ia = CofreFalso()
-    j.cfg.set("ia_ordem", {"texto": ["gemini"]})
+    j.cfg.set("ia_ordem", {"texto": ["gemini"], "traducao": ["gemini"]})
     j.cfg.set("ia_consentimento_texto", ["gemini"])
     chamadas = []
 
@@ -6968,7 +6971,7 @@ def test_encaminhar_mostra_grupo_sem_conversa_e_cria_a_conversa_de_grupo(
     vistos = {}
 
     class Dialogo:
-        def __init__(self, pai, destinos, rotulo_de, resumo, categorias=None):
+        def __init__(self, pai, destinos, rotulo_de, resumo, categorias=None, **k):
             vistos["destinos"] = destinos
             vistos["categorias"] = categorias
 
@@ -9924,7 +9927,7 @@ def test_botao_agendar_envio_fica_logo_depois_de_enviar_e_agenda(j,
 
 def _bot_tradutor(j, monkeypatch, respostas):
     """Liga o bot tradutor e devolve (pedidos, falas, provedor)."""
-    j.cfg.set("ia_bot_traduzir", True)
+    j.cfg.set("ia_ordem", {"traducao": ["bot:traducao"]})
     j.cfg.set("ia_bot_traducao_nome", "@tradutor")
     pedidos = []
 
@@ -9968,7 +9971,7 @@ def test_bot_tradutor_que_falha_segue_pelos_provedores(j, monkeypatch):
     j.caixa.SetValue("Bom dia")
     j._ia_traduzir_caixa()
     assert pedidos == [("@tradutor", "Bom dia", "English")]
-    assert chamadas == [("Bom dia", {"destino": "English"})]
+    assert chamadas == [("Bom dia", {"destino": "English", "tarefa": "traducao"})]
     assert len(perguntas) == 1               # o idioma e perguntado uma vez
     assert "não traduziu" in " ".join(falas)
     assert not j._ia_texto_ocupada
@@ -9982,10 +9985,10 @@ def test_sem_a_opcao_ou_sem_nome_a_traducao_segue_so_pelos_provedores(
                         chamadas.append(texto))
     _abrir_com_caixa(j)
     j.caixa.SetValue("Bom dia")
-    j.cfg.set("ia_bot_traduzir", False)
+    j.cfg.set("ia_ordem", {})
     j.cfg.set("ia_bot_traducao_nome", "@tradutor")
     j._ia_traduzir_caixa()
-    j.cfg.set("ia_bot_traduzir", True)
+    j.cfg.set("ia_ordem", {"traducao": ["bot:traducao"]})
     j.cfg.set("ia_bot_traducao_nome", "")
     j._ia_traduzir_caixa()
     assert chamadas == ["Bom dia", "Bom dia"]

@@ -26,16 +26,38 @@ class Item:
     tipo_midia: str = ""
     nome_arquivo: str = ""
     origem: tuple = ()         # (conta_id, conversa_id, id) da mensagem original
+    legenda_ia: str = ""       # descricao da IA, usada de legenda se nao ha outra
 
 
 MIDIAS = (m.FOTO, m.VIDEO, m.VOZ, m.AUDIO, m.DOCUMENTO, m.FIGURINHA)
 
 
-def preparar(msg, caminho_da_midia):
-    """Como `_preparar`, e anota de onde a mensagem veio (`origem`)."""
+LIMITE_LEGENDA_IA = 1000      # as legendas do WhatsApp e do Telegram vao a 1024
+
+
+def legenda_da_ia(msg):
+    """"Descrição: ..." feita pela IA para foto ou video, ou "". Voz, audio e
+    figurinha nao levam legenda; PDF fica de fora (texto longo demais)."""
+    if msg.tipo not in (m.FOTO, m.VIDEO):
+        return ""
+    ia = m.extras_de(msg)["ia"]
+    texto = " ".join((ia.get("texto") or "").split())
+    if not texto or ia.get("genero") not in ("imagem", "video"):
+        return ""
+    texto = "Descrição: " + texto
+    if len(texto) > LIMITE_LEGENDA_IA:
+        texto = texto[:LIMITE_LEGENDA_IA].rstrip() + "…"
+    return texto
+
+
+def preparar(msg, caminho_da_midia, com_ia=False):
+    """Como `_preparar`, e anota de onde a mensagem veio (`origem`). `com_ia`:
+    sem legenda, a descricao feita pela IA vai de legenda (`legenda_ia`)."""
     item, motivo = _preparar(msg, caminho_da_midia)
     if item is not None:
         item.origem = (msg.conta_id, msg.conversa_id, msg.id)
+        if com_ia and item.tipo == "arquivo" and not item.texto:
+            item.legenda_ia = legenda_da_ia(msg)
     return item, motivo
 
 
@@ -116,6 +138,17 @@ def destinos(conversas, contatos, conectada, trancadas=False, grupos=(),
     meu_status = [(cid, STATUS_ID, "Meu status", STATUS_TIPO)
                   for cid in contas_status if conectada(cid)]
     return meu_status + sorted(achados, key=lambda d: d[2].lower())
+
+
+def ordenar(lista, ordem, data_de):
+    """Os destinos em ordem alfabetica ou ("recentes") com a conversa mais
+    recente primeiro; o "Meu status" fica sempre na frente. `data_de(destino)`
+    -> data da ultima atividade, ou None."""
+    from telezapp.nucleo import nova_mensagem as nm
+    status = [d for d in lista if eh_status(d)]
+    resto = nm.ordenar([d for d in lista if not eh_status(d)], ordem,
+                       data_de, nome_de=lambda d: d[2], id_de=lambda d: d)
+    return status + resto
 
 
 def filtrar(lista, busca):

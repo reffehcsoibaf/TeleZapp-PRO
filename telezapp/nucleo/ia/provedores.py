@@ -14,9 +14,10 @@ class ErroIA(Exception):
     """Algo que a pessoa precisa saber (chave recusada, limite, arquivo
     grande...). `codigo` e curto; o texto e dito a pessoa."""
 
-    def __init__(self, codigo, texto):
+    def __init__(self, codigo, texto, http=0):
         super().__init__(texto)
         self.codigo, self.texto = codigo, texto
+        self.http = http      # codigo HTTP da resposta, se veio de uma
 
 
 class Midia(NamedTuple):

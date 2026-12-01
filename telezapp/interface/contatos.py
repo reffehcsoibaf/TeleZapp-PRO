@@ -399,6 +399,15 @@ class DialogoEscolherPessoa(wx.Dialog):
                 self, choices=[r for _, r in nm.MODOS], name="Mostrar"))
             self.modo.SetSelection(0)
             self.modo.Bind(wx.EVT_CHOICE, lambda e: self._atualizar())
+        self.ordem = None
+        if com_modo:
+            from telezapp.nucleo import nova_mensagem as nm
+            self.ordem = wx.RadioBox(
+                self, label="Ordenar por",
+                choices=[r for _, r in nm.ORDENS], name="Ordenar por",
+                majorDimension=1, style=wx.RA_SPECIFY_ROWS)
+            lay.Add(self.ordem, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 10)
+            self.ordem.Bind(wx.EVT_RADIOBOX, lambda e: self._atualizar())
         self.para = campo(
             "Para (digite para buscar nos contatos e conversas, ou um "
             "telefone no formato internacional, como +55 51 99999 8888 "
@@ -428,10 +437,11 @@ class DialogoEscolherPessoa(wx.Dialog):
 
     def _atualizar(self):
         from telezapp.nucleo import nova_mensagem as nm
-        if self.modo is not None:
+        if self.modo is not None and self.ordem is not None:
             achados = self.buscar(
                 self._conta_id(), self.para.GetValue(),
-                nm.MODOS[max(self.modo.GetSelection(), 0)][0])
+                nm.MODOS[max(self.modo.GetSelection(), 0)][0],
+                nm.ORDENS[max(self.ordem.GetSelection(), 0)][0])
         else:
             achados = self.buscar(self._conta_id(), self.para.GetValue())
         self._todos = achados

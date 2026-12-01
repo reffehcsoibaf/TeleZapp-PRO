@@ -365,6 +365,16 @@ OPCOES = (
           "quem a escreveu. Para outra conta do Telegram, ou vindo do WhatsApp, "
           "o Telegram não tem como mostrar o aviso. "
           "Desmarcada, o conteúdo é reenviado como mensagem nova, sem aviso."),
+    Opcao("ia_ao_encaminhar",
+          "Levar a descrição da IA como legenda ao encaminhar foto ou vídeo",
+          "Mensagens", False,
+          "Marcada, ao encaminhar uma foto ou um vídeo que não tem legenda e "
+          "que já foi descrito pela IA, a descrição vai de legenda, com a "
+          "palavra \"Descrição:\" na frente. Se a mídia já tem legenda, nada "
+          "muda. Voz, áudio e figurinha não levam legenda e ficam como "
+          "estão. Não vale para publicar como status. No Telegram, mesmo com "
+          "o rótulo de encaminhada marcado, a mídia com descrição sai como "
+          "mensagem nova, sem o \"Encaminhada de\"."),
     Opcao("tamanho_letra", "Tamanho da letra", "Interface", 100,
           "O tamanho das letras da janela principal: listas, caixa de "
           "digitar e botões. Vale na hora.",
@@ -1456,56 +1466,45 @@ def _opcoes_de_ia():
               "Inteligência artificial", True, "Nas conversas em que você "
               "ligou a transcrição e descrição automáticas, descreve as "
               "fotos e figurinhas que chegam. A mídia é baixada sozinha."),
-        Opcao("ia_meta_primeiro", "Tentar primeiro pela Meta AI",
-              "Inteligência artificial", False, "Marcada, a transcrição de "
-              "voz e áudio e a descrição de imagens, figurinhas e vídeos "
-              "tentam primeiro a Meta AI, pela conversa dela na sua conta do "
-              "WhatsApp, sem abrir janela. Se ela não responder, ou pedir "
-              "para aceitar os termos pelo celular, vale a ordem dos "
-              "provedores abaixo, como sempre. O arquivo vai para a Meta, e "
-              "o pedido aparece na conversa com a Meta AI. Desmarcada, nada "
-              "muda.", servico="whatsapp"),
-        Opcao("ia_bot_primeiro", "Tentar primeiro por um bot do Telegram",
-              "Inteligência artificial", False, "Marcada, a transcrição de "
-              "voz e áudio e a descrição de imagens, figurinhas e vídeos "
-              "tentam primeiro o bot do Telegram escolhido abaixo, pela sua "
-              "conta do Telegram, sem abrir janela. O bot tem de responder "
-              "sozinho ao arquivo, sem comando. Se ele não responder a tempo, "
-              "vale a ordem dos provedores, como sempre. Privacidade: o bot é "
-              "um serviço de terceiros, que não é do TeleZapp PRO nem do "
-              "Telegram. Cada arquivo (voz, áudio, foto, figurinha ou vídeo) "
-              "vai para quem mantém o bot, pela sua conta do Telegram, e o "
-              "que ele faz com os dados depende dele. O pedido e a resposta "
-              "ficam na sua conversa com o bot. Marque só se aceita isso, e "
-              "evite com arquivos sensíveis. Precisa de uma conta do "
-              "Telegram conectada; sem ela, vale a ordem dos provedores. "
-              "Quando as duas estão marcadas, o bot vem antes da Meta AI. "
-              "Desmarcada, nada muda.", servico="telegram"),
-        Opcao("ia_bot_traduzir", "Traduzir primeiro por um bot do Telegram",
-              "Inteligência artificial", False, "Marcada, \"Traduzir o texto "
-              "digitado\" e \"Traduzir a mensagem selecionada\" tentam "
-              "primeiro o bot do Telegram escolhido abaixo, pela sua conta do "
+        Opcao("ia_bot_traducao_nome", "Bot do Telegram para traduzir",
+              "Inteligência artificial", "@traduciendobot", "O @nome do bot "
+              "do Telegram que traduz. Marcado na lista de provedores de "
+              "tradução, \"Traduzir o texto digitado\" e \"Traduzir a mensagem "
+              "selecionada\" tentam primeiro esse bot, pela sua conta do "
               "Telegram, sem abrir janela. O TeleZapp PRO pergunta o idioma, manda "
               "o texto como uma mensagem comum e, se o bot pedir para "
               "escolher o idioma por botões, aperta o botão desse idioma e "
               "espera a tradução. O bot tem de responder sozinho, sem "
               "comando. Se ele não responder a tempo, ou não tiver o botão "
-              "do idioma, vale a ordem dos provedores, como sempre. Privacidade: o bot é um serviço de "
-              "terceiros, que não é do TeleZapp PRO nem do Telegram. O texto "
-              "vai para quem mantém o bot, pela sua conta do Telegram, e o "
-              "que ele faz com os dados depende dele. O pedido e a resposta "
-              "ficam na sua conversa com o bot. Marque só se aceita isso, e "
-              "evite com textos sensíveis. Precisa de uma conta do Telegram "
-              "conectada e do @nome do bot abaixo. Desmarcada, nada muda.",
-              servico="telegram"),
-        Opcao("ia_bot_traducao_nome", "Bot do Telegram para traduzir",
-              "Inteligência artificial", "@traduciendobot", "O @nome do bot que recebe o "
-              "texto quando \"Traduzir primeiro por um bot do Telegram\" "
-              "está marcada.", texto=True, servico="telegram"),
+              "do idioma, vale a ordem dos provedores, como sempre. "
+              "Privacidade: o bot é um serviço de terceiros, que não é do "
+              "TeleZapp PRO nem do Telegram. O texto vai para quem mantém o bot, "
+              "pela sua conta do Telegram, e o que ele faz com os dados "
+              "depende dele. O pedido e a resposta ficam na sua conversa com "
+              "o bot. Marque só se aceita isso, e evite com textos "
+              "sensíveis. Precisa de uma conta do Telegram conectada.",
+              texto=True, servico="telegram"),
         Opcao("ia_bot_nome", "Bot do Telegram para descrever e transcrever",
               "Inteligência artificial", "@AmelieTelegramBot", "O @nome do "
-              "bot que recebe os arquivos quando \"Tentar primeiro por um bot "
-              "do Telegram\" está marcada.", texto=True, servico="telegram"),
+              "bot do Telegram que recebe os arquivos quando ele está marcado "
+              "na lista de provedores de voz e áudio, imagens e figurinhas "
+              "ou vídeos. O bot tem de responder sozinho ao arquivo, sem "
+              "comando. Precisa de uma conta do Telegram conectada. "
+              "Privacidade: o bot é um serviço de terceiros; cada arquivo vai "
+              "para quem o mantém, pela sua conta, e o pedido e a resposta "
+              "ficam na sua conversa com ele.", texto=True,
+              servico="telegram"),
+        Opcao("ia_bot_whatsapp_numero",
+              "Número do bot do WhatsApp para descrever e transcrever",
+              "Inteligência artificial", "+553172344065", "O número (com "
+              "código do país e DDD) do bot do WhatsApp que recebe os "
+              "arquivos quando ele está marcado na lista de provedores de "
+              "voz e áudio, imagens e figurinhas ou vídeos. O bot tem de "
+              "responder sozinho ao arquivo, sem comando. Precisa de uma "
+              "conta do WhatsApp conectada. Privacidade: o bot é um serviço "
+              "de terceiros; cada arquivo vai para quem o mantém, e o pedido "
+              "e a resposta ficam na sua conversa com ele.",
+              texto=True, servico="whatsapp"),
     )
 
 
@@ -1712,6 +1711,8 @@ PADROES.update({
     "sons_de_conversa": {},  # "conta|conversa" -> arquivo em sons/conversas
     "ordem_das_fixadas": [],  # "conta|conversa" na ordem em que as fixadas ficam
     "ia_ordem": {},          # tarefa -> provedores ligados, na ordem de tentativa
+    "ia_bots_nas_listas": False,   # os bots ja foram para as listas (migracao)
+    "ia_traducao_na_lista": False,   # a traducao ganhou lista propria (migracao)
     "ia_lista_modelos": {},  # provedor -> modelos que ele ofereceu
     "ia_modelos": {},        # provedor -> modelo escolhido ("" = o padrao)
     "ia_url_personalizada": "",   # endereco do provedor personalizado (https)
